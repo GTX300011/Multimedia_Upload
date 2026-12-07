@@ -4,6 +4,12 @@
  * 功能：在编辑器里「粘贴」或「拖拽」图片 / 音频 / 视频时，自动上传到本地 PicList，
  *       然后把云端地址以 Markdown（图片）或 HTML（音频 / 视频）的形式插入正文。
  *
+ * 与官方 Image Auto Upload 的关系（重要）：
+ *   本插件定位为「补充」，不是替代。只要检测到官方插件已启用（见 IMAGE_MODE = 'auto'），
+ *   本插件就只接管音频 / 视频，把图片完全让给官方插件处理，两个插件可以同时开启。
+ *   两者都监听 editor-paste / editor-drop，但本插件在该场景下不会 preventDefault，
+ *   事件会继续传给官方插件的监听器，所以不会重复上传。
+ *
  * 设计参考：obsidian-image-auto-upload-plugin (renmu123, MIT)
  *   - 使用官方 workspace 事件 editor-paste / editor-drop，而不是直接监听 DOM，
  *     这样能直接拿到正确的 Editor 实例，也不会和其它插件抢事件；
@@ -43,6 +49,20 @@ const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'mkv', 'm4v', 'avi'];
 
 // 上传期间插进正文的占位符前缀（替换时会整段查找）
 const PLACEHOLDER_PREFIX = '![上传中...';
+
+/* -----------------------------------------------------------------------------
+ * 图片处理策略（决定本插件和官方 Image Auto Upload 能否共存）
+ * -----------------------------------------------------------------------------
+ *   'auto'   （默认）检测到官方插件已启用时，把图片让给官方插件，本插件只管音频/视频；
+ *            官方插件没装 / 没启用时，本插件自己处理图片（独立可用）。
+ *   'always' 图片也由本插件上传（此时不要同时开官方插件，否则一张图会被传两次）。
+ *   'never'  完全不处理图片，只做音频 / 视频（永远不会和官方插件冲突）。
+ */
+const IMAGE_MODE = 'auto';
+
+// 官方插件在 Obsidian 里的 id（用于 auto 模式探测）。
+// 原版是 obsidian-image-auto-upload-plugin，另收录了社区里常见的 fork id。
+const OFFICIAL_PLUGIN_IDS = ['obsidian-image-auto-upload-plugin', 'image-auto-upload'];
 
 // 文件没有扩展名时（例如剪贴板里的 blob），用 MIME 反推扩展名
 const MIME_EXT = {
@@ -304,7 +324,10 @@ class MultimediaAutoUploadPlugin extends Plugin {
       })
     );
 
-    console.log('[multimedia-auto-upload] loaded, endpoint =', PICLIST_UPLOAD_URL);
+    console.log(
+      '[multimedia-auto-upload] loaded | endpoint =', PICLIST_UPLOAD_URL,
+      '| image mode =', IMAGE_MODE
+    );
   }
 
   onunload() {
@@ -352,19 +375,59 @@ class MultimediaAutoUploadPlugin extends Plugin {
   }
 
   /**
-   * 从文件列表里挑出支持的类型。
-   * 规则：只有当「全部文件」都受支持时才接管；
-   * 混合类型（比如 图片 + PDF）直接返回 null，交给 Obsidian 原样本地保存，
-   * 避免把不支持的 PDF 也一并吞掉。
+   * 从文件列表里挑出本插件要接管的文件。
+   * 规则：
+   *   1) 只要有「不属于图片/音频/视频」的文件（比如 PDF），整体放行，
+   *      交给 Obsidian 原本的本地保存，避免把不支持的文件吞掉；
+   *   2) 图片按 IMAGE_MODE 决定要不要接管：
+   *      - 官方 Image Auto Upload 已启用时让给它（返回 null，不 preventDefault，
+   *        事件会继续传到它的监听器上，所以不会重复上传）；
+   *      - 否则自己处理。
    */
   pickMediaFiles(files) {
     if (!files || files.length === 0) return null;
+
+    const allowImage = this.shouldHandleImages();
     const media = [];
+
     for (let i = 0; i < files.length; i++) {
-      if (getMediaKind(files[i])) media.push(files[i]);
+      const kind = getMediaKind(files[i]);
+      if (!kind) return null; // 含不支持的类型 → 整批放行
+      if (kind === 'image' && !allowImage) return null; // 图片交给官方插件 / Obsidian
+      media.push(files[i]);
     }
-    if (media.length !== files.length) return null;
-    return media;
+    return media.length ? media : null;
+  }
+
+  /** 根据 IMAGE_MODE 判断当前是否由本插件处理图片 */
+  shouldHandleImages() {
+    if (IMAGE_MODE === 'always') return true;
+    if (IMAGE_MODE === 'never') return false;
+    // 'auto'：官方插件在位就让位
+    return !this.isOfficialPluginEnabled();
+  }
+
+  /**
+   * 探测官方 Image Auto Upload 插件是否已启用。
+   * 用 Obsidian 的内部 API（app.plugins），这是社区插件之间互相检测的通用做法。
+   * 注意：是在每次事件里实时判断，所以运行中启用/停用官方插件都能立刻生效。
+   */
+  isOfficialPluginEnabled() {
+    try {
+      const plugins = this.app.plugins;
+      if (!plugins) return false;
+      for (let i = 0; i < OFFICIAL_PLUGIN_IDS.length; i++) {
+        const id = OFFICIAL_PLUGIN_IDS[i];
+        // enabledPlugins 是 Set<string>；plugins 是 { id: 实例 }
+        if (plugins.enabledPlugins && typeof plugins.enabledPlugins.has === 'function') {
+          if (plugins.enabledPlugins.has(id)) return true;
+        }
+        if (plugins.plugins && plugins.plugins[id]) return true;
+      }
+    } catch (e) {
+      // 内部 API 变动时静默降级为「未启用」
+    }
+    return false;
   }
 
   /** 取当前笔记路径，用于解析附件目录（"./assets" 这类相对配置） */
