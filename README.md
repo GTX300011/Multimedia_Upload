@@ -8,7 +8,18 @@
 
 > 仅支持桌面端（`isDesktopOnly: true`），因为需要访问 `127.0.0.1` 上的本地服务。
 
----
+## 与 Image Auto Upload 共存
+
+本插件定位是 [Image Auto Upload](https://github.com/renmu123/obsidian-image-auto-upload-plugin) 的**补充**，不是替代品：它管图片，本插件补上音频和视频。
+
+两个插件可以同时启用，不会重复上传：
+
+- 默认 `IMAGE_MODE = 'auto'`：启动时/每次事件时检测官方插件是否已启用。已启用 → 本插件**只接管音频和视频**，图片完全不碰（不 `preventDefault`，事件继续交给官方插件处理）；未启用 → 本插件自己处理图片，独立可用。
+- 想强制自己处理图片：把 `main.js` 里的 `IMAGE_MODE` 改成 `'always'`（此时**不要**再开官方插件，否则一张图会被传两次）。
+- 只想做音视频、永远不碰图片：改成 `'never'`。
+- 两个插件 id 不同（`obsidian-image-auto-upload-plugin` / `multimedia-auto-upload`），Obsidian 会同时加载，互不覆盖。
+
+> 注意：如果一次拖入「图片 + 视频」这种混合批次，本插件会整批放行（交给官方插件 / Obsidian），避免批次被拆成两半、链接顺序错乱。
 
 ## 功能特性
 
@@ -19,6 +30,7 @@
 - **失败兜底**：PicList 未启动或上传失败时，右上角 `Notice` 提示，并按 Obsidian 的「新附件默认位置」设置把文件保存到本地，插入 `![[路径]]`，行为与原生一致。
 - **Ctrl / Cmd + 拖拽**：不上传，保持 Obsidian 原本的本地保存行为。
 - **混合类型保护**：只有全部文件都是图片/音视频时才接管，图片 + PDF 这种混合拖拽会原样交给 Obsidian。
+- **可与官方插件共存**：检测到 Image Auto Upload 已启用时自动让位，只处理音频/视频（见上一节）。
 
 ## 支持的格式
 
@@ -73,6 +85,22 @@ const MULTIPART_FIELD = 'list'; // PicList 用 multer().any()，字段名任意
 - 无法在移动端使用（需要访问本地 HTTP 服务）。
 - 上传是串行的，一次拖入很多大视频会按顺序逐个上传。
 - 剪贴板里的图片没有本地路径，只能走 multipart；若 PicList 所在机器与 Obsidian 不在同一台机器上，则无法使用。
+
+## FAQ
+
+**为什么这个仓库只有几个文件，而 Image Auto Upload 有一堆文件？**
+
+因为那个仓库是 TypeScript 开发工程：`src/` 是源码，`rollup.config.js` / `tsconfig.json` / `package.json` / `pnpm-lock.yaml` 是构建工具链，`test/` 是测试，`lang/locale/*` 是 20 多种翻译，`CHANGELOG.md` 是发布记录。**Obsidian 运行时真正只加载 3 个文件：`manifest.json`、`main.js`、`styles.css`**，其余在发布 Release 时都被编译进 `main.js`。
+
+本仓库是手写纯 JavaScript、零构建，`main.js` 即全部逻辑，所以文件少。文件数量和功能多少没有关系。
+
+**会和 Image Auto Upload 冲突吗？**
+
+不会。两个插件 id 不同，Obsidian 会同时加载；本插件检测到官方插件已启用时会跳过图片，只处理音频和视频（详见「与 Image Auto Upload 共存」）。
+
+**能上传到官方插件支持的 PicGo / PicGo-Core 吗？**
+
+本插件只对接 PicList 的本地 HTTP 接口（`127.0.0.1:36677`）。PicList 本身兼容 PicGo 配置，所以图床设置可以直接复用。
 
 ## 开发与发布
 
