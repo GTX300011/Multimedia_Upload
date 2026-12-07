@@ -1,0 +1,9 @@
+{
+  "id": "multimedia-auto-upload",
+  "name": "Multimedia Auto Upload",
+  "version": "1.0.0",
+  "minAppVersion": "1.0.0",
+  "description": "Paste or drop images / audio / video into the editor and upload them to PicList automatically, then insert the cloud links.",
+  "author": "Local Plugin",
+  "isDesktopOnly": true
+}

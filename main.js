@@ -1,0 +1,508 @@
+/*
+ * Multimedia Auto Upload —— Obsidian 插件（纯 JavaScript，无需编译）
+ * =============================================================================
+ * 功能：在编辑器里「粘贴」或「拖拽」图片 / 音频 / 视频时，自动上传到本地 PicList，
+ *       然后把云端地址以 Markdown（图片）或 HTML（音频 / 视频）的形式插入正文。
+ *
+ * 设计参考：obsidian-image-auto-upload-plugin (renmu123, MIT)
+ *   - 使用官方 workspace 事件 editor-paste / editor-drop，而不是直接监听 DOM，
+ *     这样能直接拿到正确的 Editor 实例，也不会和其它插件抢事件；
+ *   - 采用「占位符」方案：先同步插入 `![上传中...id]()`，
+ *     上传完成后再按占位符查找替换。好处是上传期间用户移动光标、继续打字、
+ *     甚至切换文件都不会插错位置，多文件顺序也天然正确；
+ *   - 拖拽时用 electron 的 webUtils.getPathForFile 取本地真实路径
+ *     （Electron 32 之后 File.path 已被移除）；
+ *   - Ctrl / Cmd + 拖拽 = 跳过上传，保持 Obsidian 原本的本地保存行为。
+ *
+ * 与 PicList 的通信要点（已对照 PicList 源码 src/main/server/requestBody.ts 确认）：
+ *   - PicList 服务端用 multer().any() 解析 multipart，字段名随意，这里用 "list"；
+ *   - requestUrl 的 body 只接受 string / ArrayBuffer，不接受 FormData 对象，
+ *     所以 multipart 报文体必须自己按字节拼出来（下面的 uploadOneFile）。
+ *   - 必须用 requestUrl（走 Electron net 模块）才能绕开 CORS，不能用 fetch。
+ */
+
+'use strict';
+
+const { Plugin, Notice, requestUrl } = require('obsidian');
+
+/* =============================================================================
+ * 一、配置区（硬编码，不需要设置面板）
+ * ========================================================================== */
+
+// PicList 本地服务地址（默认端口 36677）
+const PICLIST_UPLOAD_URL = 'http://127.0.0.1:36677/upload';
+
+// multipart 里的字段名。PicList 用 multer().any()，字段名随意，
+// 这里沿用 Image Auto Upload 的 "list"，兼容性最好。
+const MULTIPART_FIELD = 'list';
+
+// 支持的扩展名（想加格式直接往数组里加）
+const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'avif'];
+const AUDIO_EXTS = ['mp3', 'wav', 'm4a', 'aac', 'flac', 'ogg', 'opus'];
+const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'mkv', 'm4v', 'avi'];
+
+// 上传期间插进正文的占位符前缀（替换时会整段查找）
+const PLACEHOLDER_PREFIX = '![上传中...';
+
+// 文件没有扩展名时（例如剪贴板里的 blob），用 MIME 反推扩展名
+const MIME_EXT = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/svg+xml': '.svg',
+  'image/bmp': '.bmp',
+  'image/avif': '.avif',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/aac': '.aac',
+  'audio/flac': '.flac',
+  'audio/ogg': '.ogg',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+  'video/x-matroska': '.mkv',
+};
+
+/* =============================================================================
+ * 二、工具函数
+ * ========================================================================== */
+
+/** 取小写扩展名（不带点），没有则返回空串 */
+function getExtension(name) {
+  const m = /\.([a-z0-9]{1,8})$/i.exec(name || '');
+  return m ? m[1].toLowerCase() : '';
+}
+
+/** 判断文件类型：返回 'image' / 'audio' / 'video' / null */
+function getMediaKind(file) {
+  const ext = getExtension(file && file.name);
+  if (IMAGE_EXTS.indexOf(ext) !== -1) return 'image';
+  if (AUDIO_EXTS.indexOf(ext) !== -1) return 'audio';
+  if (VIDEO_EXTS.indexOf(ext) !== -1) return 'video';
+
+  // 扩展名不认识时再用 MIME 兜底（例如 image/svg+xml、video/quicktime）
+  const mime = ((file && file.type) || '').toLowerCase();
+  if (mime.indexOf('image/') === 0) return 'image';
+  if (mime.indexOf('audio/') === 0) return 'audio';
+  if (mime.indexOf('video/') === 0) return 'video';
+  return null;
+}
+
+/** 从 ClipboardEvent.clipboardData / DragEvent.dataTransfer 里取出文件列表 */
+function collectFiles(data) {
+  const out = [];
+  if (!data) return out;
+
+  const files = data.files;
+  if (files && files.length) {
+    for (let i = 0; i < files.length; i++) out.push(files[i]);
+    return out;
+  }
+  // 个别场景 files 为空、只有 items（例如从某些截图工具 / 网页拖拽）
+  const items = data.items;
+  if (items && items.length) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item && item.kind === 'file' && typeof item.getAsFile === 'function') {
+        const f = item.getAsFile();
+        if (f) out.push(f);
+      }
+    }
+  }
+  return out;
+}
+
+/** 生成上传用的文件名：补扩展名 + 去掉会破坏 multipart 头的字符 */
+function makeFileName(file, index) {
+  let name = ((file && file.name) || '').trim();
+  if (!name) name = 'pasted-' + Date.now() + '-' + (index + 1);
+
+  if (!getExtension(name)) {
+    const ext = MIME_EXT[((file && file.type) || '').toLowerCase()] || '';
+    if (ext) name += ext;
+  }
+  return name.replace(/["\r\n]/g, '_');
+}
+
+/** 同一批文件重名时追加 -2、-3，避免云端互相覆盖 */
+function uniqueName(name, usedNames) {
+  if (!usedNames.has(name)) {
+    usedNames.add(name);
+    return name;
+  }
+  const dot = name.lastIndexOf('.');
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : '';
+  let n = 2;
+  let candidate = base + '-' + n + ext;
+  while (usedNames.has(candidate)) {
+    n += 1;
+    candidate = base + '-' + n + ext;
+  }
+  usedNames.add(candidate);
+  return candidate;
+}
+
+/** 短随机串，用来拼唯一的占位符 */
+function randomId() {
+  return Math.random().toString(36).slice(2, 8);
+}
+
+/** 按类型生成插入正文的最终内容 */
+function buildMarkup(kind, url) {
+  if (kind === 'image') {
+    // URL 里如果有空格或括号，用 <> 包起来，Markdown 才能正确识别
+    const safe = /[\s()<>]/.test(url) ? '<' + url.replace(/>/g, '%3E') + '>' : url;
+    return '![](' + safe + ')';
+  }
+  const attr = String(url).replace(/"/g, '&quot;');
+  if (kind === 'audio') return '<audio controls src="' + attr + '"></audio>';
+  return '<video controls width="100%" src="' + attr + '"></video>';
+}
+
+/**
+ * 取文件的本地绝对路径。
+ * Electron 32+ 已经移除了 File.path，必须用 webUtils.getPathForFile(file)。
+ * 只有在桌面端（拖拽进来的文件）才有值，剪贴板里的 blob 拿不到。
+ */
+function getLocalPathOfFile(file) {
+  try {
+    if (file && typeof file.path === 'string' && file.path) return file.path;
+    const { webUtils } = require('electron');
+    if (webUtils && typeof webUtils.getPathForFile === 'function') {
+      return webUtils.getPathForFile(file) || '';
+    }
+  } catch (e) {
+    // 非 Electron 环境或 API 不存在，忽略
+  }
+  return '';
+}
+
+/* =============================================================================
+ * 三、PicList 接口通信
+ * ========================================================================== */
+
+/**
+ * 解析 PicList 返回内容。
+ * 成功：{ success: true, result: ["https://..."], fullResult: [...] }
+ * 失败：{ success: false, message: "..." }
+ */
+function parsePicListResponse(res) {
+  if (!res) throw new Error('PicList 无响应');
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error('PicList 返回 HTTP ' + res.status);
+  }
+
+  let data = null;
+  try {
+    data = res.json; // Obsidian 已自动解析 JSON
+  } catch (e) {
+    data = null;
+  }
+  if (!data) {
+    try {
+      data = JSON.parse(res.text);
+    } catch (e2) {
+      throw new Error('PicList 返回的内容不是合法 JSON');
+    }
+  }
+  if (!data) throw new Error('PicList 返回内容为空');
+
+  if (data.success === false) {
+    throw new Error(data.message || data.msg || 'PicList 上传失败');
+  }
+
+  const result = data.result !== undefined ? data.result : data.data;
+  const url = Array.isArray(result) ? result[0] : typeof result === 'string' ? result : null;
+  if (!url) throw new Error('PicList 没有返回文件 URL');
+  return url;
+}
+
+/**
+ * 【主路径】把文件二进制以 multipart/form-data 发给 PicList。
+ *
+ * requestUrl 的 body 只支持 string / ArrayBuffer，传 FormData 对象是无效的，
+ * 所以这里手工拼报文（和 Image Auto Upload 的 payloadGenerator 同一思路）：
+ *
+ *   --boundary\r\n
+ *   Content-Disposition: form-data; name="list"; filename="xxx.mp4"\r\n
+ *   Content-Type: video/mp4\r\n
+ *   \r\n
+ *   <文件二进制>\r\n
+ *   --boundary--\r\n
+ */
+async function uploadOneFile(file, fileName) {
+  const boundary =
+    '----ObsidianPicList' + Date.now().toString(16) + Math.random().toString(16).slice(2, 10);
+  const encoder = new TextEncoder();
+
+  const head = encoder.encode(
+    '--' + boundary + '\r\n' +
+      'Content-Disposition: form-data; name="' + MULTIPART_FIELD + '"; filename="' + fileName + '"\r\n' +
+      'Content-Type: ' + (file.type || 'application/octet-stream') + '\r\n\r\n'
+  );
+  const tail = encoder.encode('\r\n--' + boundary + '--\r\n');
+
+  // 音视频可能几十上百 MB；PicList 在本机，直接读进内存发送即可
+  const content = new Uint8Array(await file.arrayBuffer());
+
+  const body = new Uint8Array(head.length + content.length + tail.length);
+  body.set(head, 0);
+  body.set(content, head.length);
+  body.set(tail, head.length + content.length);
+
+  const res = await requestUrl({
+    url: PICLIST_UPLOAD_URL,
+    method: 'POST',
+    // boundary 必须和报文里的一致，否则 PicList 解析不出文件
+    contentType: 'multipart/form-data; boundary=' + boundary,
+    body: body.buffer, // ArrayBuffer，不能传 FormData
+    throw: false, // 非 2xx 不抛异常，统一交给 parsePicListResponse 处理
+  });
+
+  return parsePicListResponse(res);
+}
+
+/**
+ * 【备用路径】PicList 也能直接读本地路径：POST JSON { list: ["C:\\...\\a.mp4"] }。
+ * 拖拽进来的文件有真实路径，multipart 失败时可以走这条路（省一次大文件传输）。
+ */
+async function uploadByLocalPath(localPath) {
+  const res = await requestUrl({
+    url: PICLIST_UPLOAD_URL,
+    method: 'POST',
+    contentType: 'application/json',
+    body: JSON.stringify({ list: [localPath] }),
+    throw: false,
+  });
+  return parsePicListResponse(res);
+}
+
+/* =============================================================================
+ * 四、插件主体
+ * ========================================================================== */
+
+class MultimediaAutoUploadPlugin extends Plugin {
+  onload() {
+    // editor-paste / editor-drop 是 Obsidian 官方事件：
+    // 事件回调里 evt.preventDefault() 就能阻止 Obsidian 的默认处理
+    // （默认处理 = 把文件存进附件目录并插入 ![[文件名]]）。
+    this.registerEvent(
+      this.app.workspace.on('editor-paste', (evt, editor, view) => {
+        this.onEditorPaste(evt, editor, view);
+      })
+    );
+
+    this.registerEvent(
+      this.app.workspace.on('editor-drop', (evt, editor, view) => {
+        this.onEditorDrop(evt, editor, view);
+      })
+    );
+
+    console.log('[multimedia-auto-upload] loaded, endpoint =', PICLIST_UPLOAD_URL);
+  }
+
+  onunload() {
+    // 事件都通过 registerEvent 注册，Obsidian 会自动解绑
+    console.log('[multimedia-auto-upload] unloaded');
+  }
+
+  /* ------------------------- 事件拦截 ------------------------- */
+
+  /** 粘贴：剪贴板里是图片 / 音视频时接管 */
+  onEditorPaste(evt, editor, view) {
+    if (evt.defaultPrevented) return; // 已被其它插件处理，放行
+
+    const files = collectFiles(evt.clipboardData);
+    const media = this.pickMediaFiles(files);
+    if (!media) return;
+    if (media.length === 0) return; // 不是音视频/图片，保持 Obsidian 默认粘贴
+
+    // ★ 关键：阻止 Obsidian 把文件写进附件目录并插入本地内链
+    evt.preventDefault();
+
+    this.handleFiles(editor, media, this.resolveSourcePath(view)).catch((err) => {
+      console.error('[multimedia-auto-upload] 粘贴处理失败', err);
+    });
+  }
+
+  /** 拖拽：落到编辑器里的文件是音视频/图片时接管 */
+  onEditorDrop(evt, editor, view) {
+    if (evt.defaultPrevented) return;
+    // Ctrl（macOS 上 Cmd）拖拽 = 明确要求本地保存，不上传
+    if (evt.ctrlKey || evt.metaKey) return;
+
+    const files = collectFiles(evt.dataTransfer);
+    const media = this.pickMediaFiles(files);
+    if (!media) return;
+    if (media.length === 0) return;
+
+    // ★ 关键：同样在这里掐断，Obsidian 就不会生成 ![[文件名]]，
+    //   所以不需要「上传完再删除本地内链」这种事后补救。
+    evt.preventDefault();
+
+    this.handleFiles(editor, media, this.resolveSourcePath(view)).catch((err) => {
+      console.error('[multimedia-auto-upload] 拖拽处理失败', err);
+    });
+  }
+
+  /**
+   * 从文件列表里挑出支持的类型。
+   * 规则：只有当「全部文件」都受支持时才接管；
+   * 混合类型（比如 图片 + PDF）直接返回 null，交给 Obsidian 原样本地保存，
+   * 避免把不支持的 PDF 也一并吞掉。
+   */
+  pickMediaFiles(files) {
+    if (!files || files.length === 0) return null;
+    const media = [];
+    for (let i = 0; i < files.length; i++) {
+      if (getMediaKind(files[i])) media.push(files[i]);
+    }
+    if (media.length !== files.length) return null;
+    return media;
+  }
+
+  /** 取当前笔记路径，用于解析附件目录（"./assets" 这类相对配置） */
+  resolveSourcePath(view) {
+    if (view && view.file && view.file.path) return view.file.path;
+    const active = this.app.workspace.getActiveFile();
+    return active ? active.path : '';
+  }
+
+  /* ------------------------- 上传 + 替换 ------------------------- */
+
+  /**
+   * 核心流程：
+   *   1) 先为每个文件同步插入占位符（保证顺序和插入位置）；
+   *   2) 逐个上传，成功就把占位符替换成云端链接；
+   *   3) 失败弹 Notice，并把文件按 Obsidian 的方式存到本地附件目录，
+   *      占位符替换成本地内链 ![[路径]]。
+   */
+  async handleFiles(editor, files, sourcePath) {
+    const usedNames = new Set();
+
+    // ---- 步骤 1：同步插入占位符（这一步必须在任何 await 之前完成）----
+    const tasks = files.map((file, index) => {
+      const placeholder = PLACEHOLDER_PREFIX + randomId() + ']()';
+      const name = uniqueName(makeFileName(file, index), usedNames);
+      // 每个占位符后跟一个换行，替换后自然独占一行
+      editor.replaceSelection(placeholder + '\n');
+      return {
+        file: file,
+        name: name,
+        kind: getMediaKind(file),
+        placeholder: placeholder,
+      };
+    });
+
+    const total = tasks.length;
+    // 第二个参数 0：不自动消失，上传结束后手动 hide
+    const notice = new Notice(total === 1 ? '正在上传…' : '正在上传 1/' + total + '…', 0);
+
+    try {
+      for (let i = 0; i < total; i++) {
+        const task = tasks[i];
+        notice.setMessage('正在上传 (' + (i + 1) + '/' + total + ')：' + task.name);
+
+        let url = null;
+        let lastError = null;
+
+        // 主路径：multipart 传二进制
+        try {
+          url = await uploadOneFile(task.file, task.name);
+        } catch (err) {
+          lastError = err;
+          // 备用路径：拖进来的文件有本地路径，让 PicList 自己去读
+          const localPath = getLocalPathOfFile(task.file);
+          if (localPath) {
+            try {
+              url = await uploadByLocalPath(localPath);
+              lastError = null;
+            } catch (err2) {
+              lastError = err2;
+            }
+          }
+        }
+
+        if (url) {
+          this.replaceFirst(editor, task.placeholder, buildMarkup(task.kind, url));
+          continue;
+        }
+
+        // ---- 上传失败：提示 + 退回本地保存 ----
+        console.error('[multimedia-auto-upload] 上传失败：', task.name, lastError);
+        new Notice('上传失败：' + task.name + '\n' + ((lastError && lastError.message) || ''));
+
+        const savedPath = await this.saveLocally(task.file, task.name, sourcePath);
+        // 占位符替换成本地内链（和 Obsidian 默认行为一致），或一个醒目的失败标记
+        this.replaceFirst(editor, task.placeholder, savedPath ? '![[' + savedPath + ']]' : '⚠️ 上传失败');
+      }
+    } finally {
+      notice.hide();
+    }
+  }
+
+  /**
+   * 按占位符查找并替换（占位符方案的核心）。
+   * 之所以不用「事件发生时记下的光标坐标」，是因为上传期间用户可能：
+   *   - 继续打字、移动光标、滚动、切换标签页、撤销修改……
+   * 那时坐标早就失效了，按唯一占位符查找才是最稳的。
+   * 如果占位符被用户手动删掉了，就退化为在光标处插入。
+   */
+  replaceFirst(editor, target, replacement) {
+    try {
+      const lines = editor.getValue().split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const ch = lines[i].indexOf(target);
+        if (ch !== -1) {
+          editor.replaceRange(replacement, { line: i, ch: ch }, { line: i, ch: ch + target.length });
+          return true;
+        }
+      }
+      // 占位符不见了：直接插到光标处，至少不丢内容
+      editor.replaceSelection(replacement);
+      return false;
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 替换占位符失败：', err);
+      return false;
+    }
+  }
+
+  /** 上传失败时的兜底：按 Obsidian 的「新附件默认位置」设置保存到本地 */
+  async saveLocally(file, name, sourcePath) {
+    try {
+      let path;
+      try {
+        // 由 Obsidian 按附件目录设置算出路径，并自动去重（不会覆盖已有文件）
+        path = await this.app.fileManager.getAvailablePathForAttachment(name, sourcePath || undefined);
+      } catch (e) {
+        // 老版本 / 异常兜底：放仓库根目录，加时间戳避免重名
+        path = 'pasted-' + Date.now() + '-' + name;
+      }
+
+      // 附件目录可能尚未创建
+      const dir = path.split('/').slice(0, -1).join('/');
+      if (dir && !this.app.vault.getAbstractFileByPath(dir)) {
+        try {
+          await this.app.vault.createFolder(dir);
+        } catch (e2) {
+          // 目录已存在等情况，忽略
+        }
+      }
+
+      await this.app.vault.createBinary(path, await file.arrayBuffer());
+      return path;
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 本地保存失败：', name, err);
+      new Notice('本地保存失败：' + name);
+      return null;
+    }
+  }
+}
+
+module.exports = MultimediaAutoUploadPlugin;
