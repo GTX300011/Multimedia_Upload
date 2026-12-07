@@ -1,7 +1,7 @@
 {
   "id": "multimedia-auto-upload",
   "name": "Multimedia Auto Upload",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "minAppVersion": "1.0.0",
   "description": "Upload audio and video to PicList on paste/drop. Works alongside Image Auto Upload: when both are enabled, images are left to the official plugin.",
   "author": "Local Plugin",

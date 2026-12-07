@@ -29,14 +29,19 @@
 
 'use strict';
 
-const { Plugin, Notice, requestUrl } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, requestUrl } = require('obsidian');
 
 /* =============================================================================
- * 一、配置区（硬编码，不需要设置面板）
+ * 一、配置区
+ *   默认值写在这里；实际运行时读的是 data.json（设置面板里可改）。
  * ========================================================================== */
 
-// PicList 本地服务地址（默认端口 36677）
-const PICLIST_UPLOAD_URL = 'http://127.0.0.1:36677/upload';
+const DEFAULT_SETTINGS = {
+  // PicList 本地服务地址（默认端口 36677）
+  uploadUrl: 'http://127.0.0.1:36677/upload',
+  // 图片处理策略，见下方注释
+  imageMode: 'auto',
+};
 
 // multipart 里的字段名。PicList 用 multer().any()，字段名随意，
 // 这里沿用 Image Auto Upload 的 "list"，兼容性最好。
@@ -51,14 +56,13 @@ const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'mkv', 'm4v', 'avi'];
 const PLACEHOLDER_PREFIX = '![上传中...';
 
 /* -----------------------------------------------------------------------------
- * 图片处理策略（决定本插件和官方 Image Auto Upload 能否共存）
+ * 图片处理策略（设置面板里的「图片处理策略」下拉框，存到 data.json）
  * -----------------------------------------------------------------------------
  *   'auto'   （默认）检测到官方插件已启用时，把图片让给官方插件，本插件只管音频/视频；
  *            官方插件没装 / 没启用时，本插件自己处理图片（独立可用）。
  *   'always' 图片也由本插件上传（此时不要同时开官方插件，否则一张图会被传两次）。
  *   'never'  完全不处理图片，只做音频 / 视频（永远不会和官方插件冲突）。
  */
-const IMAGE_MODE = 'auto';
 
 // 官方插件在 Obsidian 里的 id（用于 auto 模式探测）。
 // 原版是 obsidian-image-auto-upload-plugin，另收录了社区里常见的 fork id。
@@ -256,7 +260,7 @@ function parsePicListResponse(res) {
  *   <文件二进制>\r\n
  *   --boundary--\r\n
  */
-async function uploadOneFile(file, fileName) {
+async function uploadOneFile(file, fileName, uploadUrl) {
   const boundary =
     '----ObsidianPicList' + Date.now().toString(16) + Math.random().toString(16).slice(2, 10);
   const encoder = new TextEncoder();
@@ -277,7 +281,7 @@ async function uploadOneFile(file, fileName) {
   body.set(tail, head.length + content.length);
 
   const res = await requestUrl({
-    url: PICLIST_UPLOAD_URL,
+    url: uploadUrl,
     method: 'POST',
     // boundary 必须和报文里的一致，否则 PicList 解析不出文件
     contentType: 'multipart/form-data; boundary=' + boundary,
@@ -292,9 +296,9 @@ async function uploadOneFile(file, fileName) {
  * 【备用路径】PicList 也能直接读本地路径：POST JSON { list: ["C:\\...\\a.mp4"] }。
  * 拖拽进来的文件有真实路径，multipart 失败时可以走这条路（省一次大文件传输）。
  */
-async function uploadByLocalPath(localPath) {
+async function uploadByLocalPath(localPath, uploadUrl) {
   const res = await requestUrl({
-    url: PICLIST_UPLOAD_URL,
+    url: uploadUrl,
     method: 'POST',
     contentType: 'application/json',
     body: JSON.stringify({ list: [localPath] }),
@@ -308,7 +312,9 @@ async function uploadByLocalPath(localPath) {
  * ========================================================================== */
 
 class MultimediaAutoUploadPlugin extends Plugin {
-  onload() {
+  async onload() {
+    await this.loadSettings();
+
     // editor-paste / editor-drop 是 Obsidian 官方事件：
     // 事件回调里 evt.preventDefault() 就能阻止 Obsidian 的默认处理
     // （默认处理 = 把文件存进附件目录并插入 ![[文件名]]）。
@@ -324,10 +330,24 @@ class MultimediaAutoUploadPlugin extends Plugin {
       })
     );
 
+    // 注册设置面板：这样「设置 → 第三方插件」左侧才会出现本插件的入口
+    this.addSettingTab(new MultimediaSettingTab(this.app, this));
+
     console.log(
-      '[multimedia-auto-upload] loaded | endpoint =', PICLIST_UPLOAD_URL,
-      '| image mode =', IMAGE_MODE
+      '[multimedia-auto-upload] loaded | endpoint =', this.settings.uploadUrl,
+      '| image mode =', this.settings.imageMode
     );
+  }
+
+  /* ------------------------- 设置读写 ------------------------- */
+
+  async loadSettings() {
+    // Object.assign 到新对象，避免缺字段时把默认值对象本身改掉
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, (await this.loadData()) || {});
+  }
+
+  async saveSettings() {
+    await this.saveData(this.settings);
   }
 
   onunload() {
@@ -399,10 +419,11 @@ class MultimediaAutoUploadPlugin extends Plugin {
     return media.length ? media : null;
   }
 
-  /** 根据 IMAGE_MODE 判断当前是否由本插件处理图片 */
+  /** 根据设置里的 imageMode 判断当前是否由本插件处理图片 */
   shouldHandleImages() {
-    if (IMAGE_MODE === 'always') return true;
-    if (IMAGE_MODE === 'never') return false;
+    const mode = this.settings.imageMode;
+    if (mode === 'always') return true;
+    if (mode === 'never') return false;
     // 'auto'：官方插件在位就让位
     return !this.isOfficialPluginEnabled();
   }
@@ -477,14 +498,14 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
         // 主路径：multipart 传二进制
         try {
-          url = await uploadOneFile(task.file, task.name);
+          url = await uploadOneFile(task.file, task.name, this.settings.uploadUrl);
         } catch (err) {
           lastError = err;
           // 备用路径：拖进来的文件有本地路径，让 PicList 自己去读
           const localPath = getLocalPathOfFile(task.file);
           if (localPath) {
             try {
-              url = await uploadByLocalPath(localPath);
+              url = await uploadByLocalPath(localPath, this.settings.uploadUrl);
               lastError = null;
             } catch (err2) {
               lastError = err2;
@@ -565,6 +586,145 @@ class MultimediaAutoUploadPlugin extends Plugin {
       new Notice('本地保存失败：' + name);
       return null;
     }
+  }
+
+  /* ------------------------- 设置面板用的辅助方法 ------------------------- */
+
+  /**
+   * 设置面板里的「测试连接」：向 PicList 发心跳请求。
+   * 上传地址是 .../upload，心跳地址是 .../heartbeat（PicList 两者都提供）。
+   */
+  async testConnection() {
+    const uploadUrl = (this.settings.uploadUrl || DEFAULT_SETTINGS.uploadUrl).replace(/\/+$/, '');
+    const heartbeatUrl = uploadUrl.replace(/\/upload$/i, '') + '/heartbeat';
+
+    try {
+      const res = await requestUrl({ url: heartbeatUrl, method: 'GET', throw: false });
+      let data = null;
+      try {
+        data = res.json;
+      } catch (e) {
+        data = null;
+      }
+      if (res.status !== 200 || !data || data.success === false) {
+        return { ok: false, message: '服务无响应（HTTP ' + res.status + '）' };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, message: (err && err.message) || '无法连接 127.0.0.1' };
+    }
+  }
+}
+
+/* =============================================================================
+ * 五、设置面板
+ *   —— 调用 addSettingTab 注册后，「设置 → 第三方插件」左侧才会出现本插件入口。
+ *      没有这一步，插件只能出现在「已安装插件」列表里，左侧不会有配置页。
+ * ========================================================================== */
+
+class MultimediaSettingTab extends PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display() {
+    const { containerEl } = this;
+    containerEl.empty();
+
+    containerEl.createEl('h2', { text: 'Multimedia Auto Upload' });
+
+    // ---- 1. 接口地址 ----
+    new Setting(containerEl)
+      .setName('PicList 上传地址')
+      .setDesc('PicList 内置服务的上传接口，默认 http://127.0.0.1:36677/upload。改完立即生效，不需要重启。')
+      .addText((text) =>
+        text
+          .setPlaceholder(DEFAULT_SETTINGS.uploadUrl)
+          .setValue(this.plugin.settings.uploadUrl)
+          .onChange(async (value) => {
+            const v = (value || '').trim();
+            this.plugin.settings.uploadUrl = v || DEFAULT_SETTINGS.uploadUrl;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    // ---- 2. 图片处理策略 ----
+    new Setting(containerEl)
+      .setName('图片处理策略')
+      .setDesc(
+        'auto：检测到官方 Image Auto Upload 已启用时，把图片让给它，本插件只处理音频/视频；' +
+          'always：图片也由本插件上传（此时不要再开官方插件，否则一张图会被传两次）；' +
+          'never：永远只处理音频/视频。'
+      )
+      .addDropdown((dd) =>
+        dd
+          .addOption('auto', 'auto（与官方插件共存，推荐）')
+          .addOption('always', 'always（图片也归本插件）')
+          .addOption('never', 'never（只做音视频）')
+          .setValue(this.plugin.settings.imageMode)
+          .onChange(async (value) => {
+            this.plugin.settings.imageMode = value;
+            await this.plugin.saveSettings();
+            this.display(); // 刷新下面「当前生效状态」那一行
+          })
+      );
+
+    // ---- 3. 当前生效状态（只读）----
+    const officialEnabled = this.plugin.isOfficialPluginEnabled();
+    const handlesImages = this.plugin.shouldHandleImages();
+    const status = [
+      officialEnabled ? '官方 Image Auto Upload：已启用' : '官方 Image Auto Upload：未启用',
+      handlesImages ? '图片：由本插件上传' : '图片：不由本插件上传',
+      '音频 / 视频：始终由本插件上传',
+    ];
+
+    new Setting(containerEl).setName('当前生效状态').setDesc(status.join(' · '));
+
+    // ---- 4. 测试连接 ----
+    new Setting(containerEl)
+      .setName('测试连接')
+      .setDesc('向 PicList 发一次心跳请求，确认服务是否在运行。')
+      .addButton((btn) =>
+        btn
+          .setButtonText('测试连接')
+          .setCta()
+          .onClick(async () => {
+            btn.setDisabled(true).setButtonText('测试中…');
+            const result = await this.plugin.testConnection();
+            btn.setDisabled(false).setButtonText('测试连接');
+            new Notice(result.ok ? '✅ PicList 连接正常' : '❌ 连接失败：' + result.message);
+          })
+      );
+
+    // ---- 5. 恢复默认 ----
+    new Setting(containerEl).setName('恢复默认').addButton((btn) =>
+      btn
+        .setButtonText('重置')
+        .setWarning()
+        .onClick(async () => {
+          this.plugin.settings = Object.assign({}, DEFAULT_SETTINGS);
+          await this.plugin.saveSettings();
+          this.display();
+          new Notice('已恢复默认设置');
+        })
+    );
+
+    // ---- 6. 说明文字 ----
+    containerEl.createEl('p', {
+      text:
+        '支持的格式 —— 图片：png / jpg / jpeg / gif / webp / bmp / svg / avif；' +
+        '音频：mp3 / wav / m4a / aac / flac / ogg / opus；' +
+        '视频：mp4 / webm / mov / mkv / m4v / avi。',
+      cls: 'setting-item-description',
+    });
+
+    containerEl.createEl('p', {
+      text:
+        '上传失败时（PicList 未启动等），插件会弹出提示，并按 Obsidian 的「新附件默认位置」把文件保存到本地，' +
+        '插入 ![[路径]]，行为和原生一致。',
+      cls: 'setting-item-description',
+    });
   }
 }
 

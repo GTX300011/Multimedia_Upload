@@ -14,9 +14,9 @@
 
 两个插件可以同时启用，不会重复上传：
 
-- 默认 `IMAGE_MODE = 'auto'`：启动时/每次事件时检测官方插件是否已启用。已启用 → 本插件**只接管音频和视频**，图片完全不碰（不 `preventDefault`，事件继续交给官方插件处理）；未启用 → 本插件自己处理图片，独立可用。
-- 想强制自己处理图片：把 `main.js` 里的 `IMAGE_MODE` 改成 `'always'`（此时**不要**再开官方插件，否则一张图会被传两次）。
-- 只想做音视频、永远不碰图片：改成 `'never'`。
+- 默认 `imageMode = 'auto'`（设置面板里可改）：每次事件时检测官方插件是否已启用。已启用 → 本插件**只接管音频和视频**，图片完全不碰（不 `preventDefault`，事件继续交给官方插件处理）；未启用 → 本插件自己处理图片，独立可用。
+- 想强制自己处理图片：设置面板里把「图片处理策略」改成 `always`（此时**不要**再开官方插件，否则一张图会被传两次）。
+- 只想做音视频、永远不碰图片：改成 `never`。
 - 两个插件 id 不同（`obsidian-image-auto-upload-plugin` / `multimedia-auto-upload`），Obsidian 会同时加载，互不覆盖。
 
 > 注意：如果一次拖入「图片 + 视频」这种混合批次，本插件会整批放行（交给官方插件 / Obsidian），避免批次被拆成两半、链接顺序错乱。
@@ -31,6 +31,7 @@
 - **Ctrl / Cmd + 拖拽**：不上传，保持 Obsidian 原本的本地保存行为。
 - **混合类型保护**：只有全部文件都是图片/音视频时才接管，图片 + PDF 这种混合拖拽会原样交给 Obsidian。
 - **可与官方插件共存**：检测到 Image Auto Upload 已启用时自动让位，只处理音频/视频（见上一节）。
+- **设置面板**：接口地址、图片策略可改，带「测试连接」按钮；配置存在 `data.json`，插件更新不丢。
 
 ## 支持的格式
 
@@ -73,12 +74,16 @@ git clone https://github.com/GTX300011/Multimedia_Upload.git multimedia-auto-upl
 
 ## 配置
 
-无设置面板，接口地址硬编码在 `main.js` 顶部：
+插件带一个简单的设置面板：**设置 → 第三方插件 → Multimedia Auto Upload**（左侧会出现入口）。
 
-```js
-const PICLIST_UPLOAD_URL = 'http://127.0.0.1:36677/upload';
-const MULTIPART_FIELD = 'list'; // PicList 用 multer().any()，字段名任意
-```
+| 选项 | 说明 |
+| --- | --- |
+| PicList 上传地址 | 默认 `http://127.0.0.1:36677/upload`，改完立即生效 |
+| 图片处理策略 | `auto` 与官方插件共存 / `always` 图片也归本插件 / `never` 只做音视频 |
+| 测试连接 | 向 PicList 发心跳请求，确认服务在跑 |
+| 恢复默认 | 一键重置 |
+
+配置保存在 `.obsidian/plugins/<插件目录>/data.json`，更新插件不会被覆盖。只有需要加新格式（`IMAGE_EXTS` / `AUDIO_EXTS` / `VIDEO_EXTS`）时才需要改 `main.js`。
 
 ## 已知限制
 
