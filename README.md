@@ -107,17 +107,23 @@ git clone https://github.com/GTX300011/Multimedia_Upload.git multimedia-auto-upl
 
 本插件只对接 PicList 的本地 HTTP 接口（`127.0.0.1:36677`）。PicList 本身兼容 PicGo 配置，所以图床设置可以直接复用。
 
+## 隐私与网络访问
+
+- 本插件**不收集**任何数据，没有统计、没有遥测、没有广告。
+- 唯一的网络请求是发往「设置里填写的 PicList 地址」（默认 `http://127.0.0.1:36677/upload`，即本机）。
+- 只有在用户主动粘贴 / 拖入文件时才会上传，不会扫描或上传仓库里已有的文件。
+
 ## 开发与发布
 
 没有构建步骤，`main.js` 直接就是可运行的 CommonJS 文件。
 
-发布新版本：
+发布新版本（**tag 必须和 `manifest.json` 的 `version` 完全一致，不能加 `v` 前缀**，否则 Obsidian 找不到对应 Release）：
 
 ```bash
-# 1. 修改 manifest.json 里的 version
+# 1. 同步修改 manifest.json 与 versions.json 里的 version
 # 2. 提交并打 tag
-git commit -am "release: v1.0.0"
-git tag v1.0.0
+git commit -am "release: 1.3.0"
+git tag 1.3.0
 git push && git push --tags
 ```
 
