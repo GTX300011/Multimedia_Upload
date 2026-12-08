@@ -332,11 +332,6 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
     // 注册设置面板：这样「设置 → 第三方插件」左侧才会出现本插件的入口
     this.addSettingTab(new MultimediaSettingTab(this.app, this));
-
-    console.log(
-      '[multimedia-auto-upload] loaded | endpoint =', this.settings.uploadUrl,
-      '| image mode =', this.settings.imageMode
-    );
   }
 
   /* ------------------------- 设置读写 ------------------------- */
@@ -352,7 +347,6 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   onunload() {
     // 事件都通过 registerEvent 注册，Obsidian 会自动解绑
-    console.log('[multimedia-auto-upload] unloaded');
   }
 
   /* ------------------------- 事件拦截 ------------------------- */
@@ -632,8 +626,7 @@ class MultimediaSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
 
-    containerEl.createEl('h2', { text: 'Multimedia Auto Upload' });
-
+    // 说明：设置页不加大标题（Obsidian 评审规范：只有一个分组时不要加顶层标题）
     // ---- 1. 接口地址 ----
     new Setting(containerEl)
       .setName('PicList 上传地址')

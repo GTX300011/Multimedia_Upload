@@ -2,8 +2,9 @@ name: Release
 
 on:
   push:
+    # Obsidian 社区目录要求 Release 的 tag 与 manifest.json 里的 version 完全一致（不带 v 前缀）
     tags:
-      - "v*"
+      - "[0-9]*.[0-9]*.[0-9]*"
 
 permissions:
   contents: write
