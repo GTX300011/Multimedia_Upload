@@ -6,6 +6,10 @@
 - 音频 → `<audio controls src="https://.../a.mp3"></audio>`
 - 视频 → `<video controls width="100%" src="https://.../a.mp4"></video>`
 
+> **Not a replacement for Image Auto Upload.** This plugin adds audio and video support to the PicList workflow. With both plugins enabled, images stay with [Image Auto Upload](https://github.com/renmu123/obsidian-image-auto-upload-plugin) and only audio/video files are uploaded here — no duplicate uploads.
+>
+> 本插件是 Image Auto Upload 的**补充**而非替代：两个都开启时，图片交给它，本插件只负责音频和视频。
+
 > 仅支持桌面端（`isDesktopOnly: true`），因为需要访问 `127.0.0.1` 上的本地服务。
 
 ## 与 Image Auto Upload 共存
