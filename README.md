@@ -1,141 +1,129 @@
 # Multimedia Auto Upload
 
-一个纯 JavaScript 编写的 Obsidian 插件：在编辑器里**粘贴 / 拖拽**图片、音频、视频时，自动上传到本机运行的 [PicList](https://piclist.cn/)，并把云端链接插入到正文。
+[English](README.md) | [简体中文](README.zh.md)
 
-- 图片 → `![](https://.../a.png)`
-- 音频 → `<audio controls src="https://.../a.mp3"></audio>`
-- 视频 → `<video controls width="100%" src="https://.../a.mp4"></video>`
+Upload audio, video, and images to a local [PicList](https://piclist.cn/) instance by pasting or dropping files into the editor, and insert the resulting cloud links into your note.
 
-> **Not a replacement for Image Auto Upload.** This plugin adds audio and video support to the PicList workflow. With both plugins enabled, images stay with [Image Auto Upload](https://github.com/renmu123/obsidian-image-auto-upload-plugin) and only audio/video files are uploaded here — no duplicate uploads.
->
-> 本插件是 Image Auto Upload 的**补充**而非替代：两个都开启时，图片交给它，本插件只负责音频和视频。
-
-> 仅支持桌面端（`isDesktopOnly: true`），因为需要访问 `127.0.0.1` 上的本地服务。
-
-## 与 Image Auto Upload 共存
-
-本插件定位是 [Image Auto Upload](https://github.com/renmu123/obsidian-image-auto-upload-plugin) 的**补充**，不是替代品：它管图片，本插件补上音频和视频。
-
-两个插件可以同时启用，不会重复上传：
-
-- 默认 `imageMode = 'auto'`（设置面板里可改）：每次事件时检测官方插件是否已启用。已启用 → 本插件**只接管音频和视频**，图片完全不碰（不 `preventDefault`，事件继续交给官方插件处理）；未启用 → 本插件自己处理图片，独立可用。
-- 想强制自己处理图片：设置面板里把「图片处理策略」改成 `always`（此时**不要**再开官方插件，否则一张图会被传两次）。
-- 只想做音视频、永远不碰图片：改成 `never`。
-- 两个插件 id 不同（`obsidian-image-auto-upload-plugin` / `multimedia-auto-upload`），Obsidian 会同时加载，互不覆盖。
-
-> 注意：如果一次拖入「图片 + 视频」这种混合批次，本插件会整批放行（交给官方插件 / Obsidian），避免批次被拆成两半、链接顺序错乱。
-
-## 功能特性
-
-- **粘贴 / 拖拽拦截**：使用 Obsidian 官方事件 `editor-paste` / `editor-drop`，并 `preventDefault()` 阻止文件被存进附件目录、阻止生成 `![[文件名]]` 本地内链。
-- **占位符机制**：上传期间先插入 `![上传中...xxxx]()`，上传完成后按占位符精确替换。上传过程中移动光标、继续打字、切换文件都不会插错位置，多文件顺序也不会乱。
-- **大文件友好**：使用 Obsidian 的 `requestUrl`（Electron `net` 模块，无 CORS 限制），手工拼 `multipart/form-data` 以 `ArrayBuffer` 发送二进制，不经过原生 `fetch`。
-- **双通道上传**：优先 multipart 发送文件字节；失败时若文件有本地路径（拖拽进编辑器的情况），再让 PicList 直接读路径（`{ "list": ["C:\\...\\a.mp4"] }`）。
-- **失败兜底**：PicList 未启动或上传失败时，右上角 `Notice` 提示，并按 Obsidian 的「新附件默认位置」设置把文件保存到本地，插入 `![[路径]]`，行为与原生一致。
-- **Ctrl / Cmd + 拖拽**：不上传，保持 Obsidian 原本的本地保存行为。
-- **混合类型保护**：只有全部文件都是图片/音视频时才接管，图片 + PDF 这种混合拖拽会原样交给 Obsidian。
-- **可与官方插件共存**：检测到 Image Auto Upload 已启用时自动让位，只处理音频/视频（见上一节）。
-- **设置面板**：接口地址、图片策略可改，带「测试连接」按钮；配置存在 `data.json`，插件更新不丢。
-
-## 支持的格式
-
-| 类型 | 扩展名 |
+| File type | Inserted markup |
 | --- | --- |
-| 图片 | `png` `jpg` `jpeg` `gif` `webp` `bmp` `svg` `avif` |
-| 音频 | `mp3` `wav` `m4a` `aac` `flac` `ogg` `opus` |
-| 视频 | `mp4` `webm` `mov` `mkv` `m4v` `avi` |
+| Image | `![](https://example.com/a.png)` |
+| Audio | `<audio controls src="https://example.com/a.mp3"></audio>` |
+| Video | `<video controls width="100%" src="https://example.com/a.mp4"></video>` |
 
-只按扩展名 / MIME 判断，想加格式改 `main.js` 顶部的 `IMAGE_EXTS` / `AUDIO_EXTS` / `VIDEO_EXTS` 即可。
+> **Not a replacement for Image Auto Upload.** This plugin adds audio and video support to the PicList workflow. When both plugins are enabled, images stay with [Image Auto Upload](https://github.com/renmu123/obsidian-image-auto-upload-plugin) and only audio/video files are uploaded here — no duplicate uploads.
 
-## 依赖
+> **Desktop only** (`isDesktopOnly: true`), because the plugin talks to a service on `127.0.0.1`.
 
-1. 安装并运行 [PicList](https://piclist.cn/)。
-2. 在 PicList 中配置好图床。
-3. 确认 PicList 的内置服务已开启，地址为 `http://127.0.0.1:36677/upload`。
+## How it works with Image Auto Upload
 
-## 安装
+This plugin is designed as a companion to [Image Auto Upload](https://github.com/renmu123/obsidian-image-auto-upload-plugin), not a competitor. Both plugins can be enabled at the same time:
 
-### 方式一：手动安装
+- Default `imageMode = auto` (configurable in settings): on every paste/drop the plugin checks whether Image Auto Upload is enabled.
+  - Enabled → this plugin handles **audio and video only**. It returns without calling `preventDefault()`, so the event continues to Image Auto Upload, which uploads the image as usual.
+  - Not enabled → this plugin also handles images, so it works standalone.
+- `always` — this plugin uploads images too. Do **not** enable Image Auto Upload in this mode, otherwise an image is uploaded twice.
+- `never` — never touch images, only audio/video. This can never conflict with Image Auto Upload.
 
-1. 下载本仓库的 `main.js` 和 `manifest.json`。
-2. 在你的 vault 中创建目录 `.obsidian/plugins/multimedia-auto-upload/`，把两个文件放进去。
-3. 重启 Obsidian → 设置 → 第三方插件 → 关闭安全模式 → 启用 **Multimedia Auto Upload**。
+Both plugins use different ids (`obsidian-image-auto-upload-plugin` vs `multimedia-auto-upload`), so Obsidian loads them side by side.
 
-### 方式二：BRAT
+> Mixed batches (for example one image plus one video dropped together) are passed through untouched, so a batch is never split between the two plugins.
 
-1. 安装 [BRAT](https://github.com/TfTHacker/obsidian42-brat) 插件。
-2. BRAT → `Add Beta plugin` → 填入 `GTX300011/Multimedia_Upload`。
-3. 启用插件。
+## Features
 
-> BRAT 需要仓库有 release（本仓库第一次发布会附上 `main.js` 与 `manifest.json`）。
+- **Paste / drop interception** using the official `editor-paste` and `editor-drop` workspace events. `preventDefault()` stops Obsidian from saving the file to the attachment folder and from inserting a local `![[file]]` embed.
+- **Placeholder based insertion.** A temporary `![Uploading...xxxx]()` marker is inserted immediately, then replaced by the final markup once the upload finishes. Moving the cursor, typing, or switching files during the upload cannot misplace the link, and multiple files keep their order.
+- **Large file friendly.** Files are sent with Obsidian's `requestUrl` (Electron `net`, no CORS limits) as a hand-built `multipart/form-data` body in an `ArrayBuffer` — never through `fetch`.
+- **Two upload paths.** Multipart first; if that fails and the file has a local path (files dropped from the file manager), PicList is asked to read the path directly with `{ "list": ["C:\\...\\a.mp4"] }`.
+- **Graceful failure.** If PicList is not running or the upload fails, a notice is shown and the file is saved locally using Obsidian's *Default location for new attachments* setting, with a `![[path]]` embed — the same behaviour as Obsidian itself.
+- **Ctrl / Cmd + drop** skips the upload and saves the file locally.
+- **Mixed file types** (for example an image plus a PDF) are left to Obsidian entirely, so unsupported files are never swallowed.
+- **Settings tab** with the PicList endpoint, the image mode, and a connection test. Settings are stored in `data.json` and survive plugin updates.
 
-### 方式三：git clone
+## Supported formats
+
+| Kind | Extensions |
+| --- | --- |
+| Image | `png` `jpg` `jpeg` `gif` `webp` `bmp` `svg` `avif` |
+| Audio | `mp3` `wav` `m4a` `aac` `flac` `ogg` `opus` |
+| Video | `mp4` `webm` `mov` `mkv` `m4v` `avi` |
+
+Detection uses the file extension first, then the MIME type. To add a format, edit `IMAGE_EXTS`, `AUDIO_EXTS` or `VIDEO_EXTS` at the top of `main.js`.
+
+## Requirements
+
+1. Install and run [PicList](https://piclist.cn/).
+2. Configure at least one image host in PicList.
+3. Make sure PicList's built-in server is running at `http://127.0.0.1:36677/upload`.
+
+## Installation
+
+### Manual
+
+1. Download `main.js` and `manifest.json` from the latest release.
+2. Put both files in `<your vault>/.obsidian/plugins/multimedia-auto-upload/`.
+3. Restart Obsidian, then enable **Multimedia Auto Upload** under *Settings → Community plugins*.
+
+### BRAT
+
+Install [BRAT](https://github.com/TfTHacker/obsidian42-brat), choose *Add Beta plugin*, and enter `GTX300011/Multimedia_Upload`.
+
+### git clone
 
 ```bash
-cd "<你的 vault>/.obsidian/plugins"
+cd "<your vault>/.obsidian/plugins"
 git clone https://github.com/GTX300011/Multimedia_Upload.git multimedia-auto-upload
 ```
 
-## 配置
+## Usage
 
-插件带一个简单的设置面板：**设置 → 第三方插件 → Multimedia Auto Upload**（左侧会出现入口）。
+1. Paste a screenshot or drag a video/audio file into a note.
+2. A marker `![Uploading...xxxx]()` appears where the file was inserted.
+3. When the upload finishes, the marker is replaced by the Markdown image or the `<audio>` / `<video>` tag.
 
-| 选项 | 说明 |
+If the upload fails, you get a notice and the file is stored in the vault instead, exactly like Obsidian's default behaviour.
+
+## Settings
+
+Open *Settings → Community plugins → Multimedia Auto Upload*.
+
+| Setting | Description |
 | --- | --- |
-| PicList 上传地址 | 默认 `http://127.0.0.1:36677/upload`，改完立即生效 |
-| 图片处理策略 | `auto` 与官方插件共存 / `always` 图片也归本插件 / `never` 只做音视频 |
-| 测试连接 | 向 PicList 发心跳请求，确认服务在跑 |
-| 恢复默认 | 一键重置 |
+| PicList endpoint | Defaults to `http://127.0.0.1:36677/upload`. Changes apply immediately. |
+| Image mode | `auto` (coexist with Image Auto Upload), `always` (upload images here), `never` (audio/video only). |
+| Connection test | Sends a request to `<endpoint>/heartbeat` and reports whether PicList is running. |
+| Reset | Restores the default settings. |
 
-配置保存在 `.obsidian/plugins/<插件目录>/data.json`，更新插件不会被覆盖。只有需要加新格式（`IMAGE_EXTS` / `AUDIO_EXTS` / `VIDEO_EXTS`）时才需要改 `main.js`。
+## Privacy and network access
 
-## 已知限制
+- This plugin collects no data. There is no telemetry, no analytics, and no ads.
+- The only network request goes to the PicList address configured in the settings (default: `http://127.0.0.1:36677/upload`, i.e. this computer).
+- Uploads only happen when you paste or drop a file. Existing vault files are never scanned or uploaded.
 
-- 无法在移动端使用（需要访问本地 HTTP 服务）。
-- 上传是串行的，一次拖入很多大视频会按顺序逐个上传。
-- 剪贴板里的图片没有本地路径，只能走 multipart；若 PicList 所在机器与 Obsidian 不在同一台机器上，则无法使用。
+## Implementation notes
 
-## FAQ
+- `editor-paste` / `editor-drop` are used instead of raw DOM listeners so the correct `Editor` instance is available and other plugins keep working.
+- `requestUrl` does not accept a `FormData` object (only `string` or `ArrayBuffer`), so the multipart body is assembled manually with `TextEncoder` and `Uint8Array`.
+- PicList's server parses uploads with `multer().any()`, so the form field name is irrelevant; `list` is used for maximum compatibility.
+- `require('electron').webUtils.getPathForFile()` is used because `File.path` was removed in Electron 32.
 
-**为什么这个仓库只有几个文件，而 Image Auto Upload 有一堆文件？**
+## Development and releasing
 
-因为那个仓库是 TypeScript 开发工程：`src/` 是源码，`rollup.config.js` / `tsconfig.json` / `package.json` / `pnpm-lock.yaml` 是构建工具链，`test/` 是测试，`lang/locale/*` 是 20 多种翻译，`CHANGELOG.md` 是发布记录。**Obsidian 运行时真正只加载 3 个文件：`manifest.json`、`main.js`、`styles.css`**，其余在发布 Release 时都被编译进 `main.js`。
+There is no build step. `main.js` is the complete, runnable CommonJS plugin source.
 
-本仓库是手写纯 JavaScript、零构建，`main.js` 即全部逻辑，所以文件少。文件数量和功能多少没有关系。
-
-**会和 Image Auto Upload 冲突吗？**
-
-不会。两个插件 id 不同，Obsidian 会同时加载；本插件检测到官方插件已启用时会跳过图片，只处理音频和视频（详见「与 Image Auto Upload 共存」）。
-
-**能上传到官方插件支持的 PicGo / PicGo-Core 吗？**
-
-本插件只对接 PicList 的本地 HTTP 接口（`127.0.0.1:36677`）。PicList 本身兼容 PicGo 配置，所以图床设置可以直接复用。
-
-## 隐私与网络访问
-
-- 本插件**不收集**任何数据，没有统计、没有遥测、没有广告。
-- 唯一的网络请求是发往「设置里填写的 PicList 地址」（默认 `http://127.0.0.1:36677/upload`，即本机）。
-- 只有在用户主动粘贴 / 拖入文件时才会上传，不会扫描或上传仓库里已有的文件。
-
-## 开发与发布
-
-没有构建步骤，`main.js` 直接就是可运行的 CommonJS 文件。
-
-发布新版本（**tag 必须和 `manifest.json` 的 `version` 完全一致，不能加 `v` 前缀**，否则 Obsidian 找不到对应 Release）：
+To publish a new version, the release tag **must exactly match** the `version` in `manifest.json` (no `v` prefix), otherwise Obsidian cannot find the release:
 
 ```bash
-# 1. 同步修改 manifest.json 与 versions.json 里的 version
-# 2. 提交并打 tag
-git commit -am "release: 1.3.0"
-git tag 1.3.0
+# 1. bump "version" in manifest.json and versions.json
+git commit -am "release: 1.3.2"
+git tag 1.3.2
 git push && git push --tags
 ```
 
-推送 tag 后，`.github/workflows/release.yml` 会自动创建 Release 并附上 `main.js`、`manifest.json`。
+`.github/workflows/release.yml` then creates the GitHub release, attaches `main.js` and `manifest.json`, and signs them with a build provenance attestation.
 
-## 致谢
+## Acknowledgements
 
-事件拦截、占位符替换、`webUtils.getPathForFile` 等实现思路参考了 [obsidian-image-auto-upload-plugin](https://github.com/renmu123/obsidian-image-auto-upload-plugin)（MIT）。
+The event handling, placeholder replacement and `webUtils.getPathForFile` approach were inspired by [obsidian-image-auto-upload-plugin](https://github.com/renmu123/obsidian-image-auto-upload-plugin) (MIT).
 
 ## License
 
