@@ -74,7 +74,7 @@ Pick one upload backend in the settings.
 
 - Uses OSS signature V1, so links do **not** depend on the host: the same signed URL works on the default endpoint and on your custom domain.
 - Set the access URL to your custom domain (for example `https://cdn.example.com`), the bucket name, and a RAM AccessKey that can `PutObject`/`GetObject` on that bucket.
-- Private links can be signed for years (default 1825 days). Public read works too if the bucket allows anonymous GET.
+- Private links are signed for **24 hours** by default. Two mechanisms keep them usable: the plugin **re-signs at render time** (so images/videos always display inside Obsidian) and a **background check every 30 minutes** refreshes links in the notes you have open. Both only compute a local HMAC — no network requests, no traffic. Public read works too if the bucket allows anonymous GET.
 - Uploads show a real progress percentage via `XMLHttpRequest`; if CORS is not configured on the bucket it falls back to `requestUrl` without a progress bar.
 
 ## Installation
@@ -117,7 +117,9 @@ Open *Settings → Community plugins → Multimedia Auto Upload*.
 | Public URL prefix (S3) | For example `https://cdn.example.com` or `https://pub-xxxx.r2.dev`. |
 | Endpoint / Region / Bucket | Standard S3 settings. R2 uses `auto` as region. |
 | Access mode (OSS) | `private` uses OSS URL signature V1; `public` inserts plain links. |
-| Signature expiry (OSS) | In days, default 1825 (5 years). |
+| Signature expiry (OSS) | In hours, default 24. |
+| Re-sign on render (OSS) | Signs each image/video/audio again when it is displayed, so notes keep working even with a stale signature. |
+| Auto refresh open notes (OSS) | Every 30 minutes, re-signs links in open notes whose `Expires` is within an hour. Local check only. |
 | Access URL (OSS) | Your custom domain (e.g. `https://cdn.example.com`) or the default bucket domain. |
 | Bucket (OSS) | Still required even with a custom domain, because the signature covers `/bucket/key`. |
 | Legacy base URL (OSS) | Optional. Enables the commands `替换旧图床链接（当前笔记）` and `替换整个仓库的旧图床链接`, which rewrite old links to the new domain. |

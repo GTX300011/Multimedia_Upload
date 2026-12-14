@@ -50,7 +50,9 @@ const DEFAULT_SETTINGS = {
     accessKeyId: '',
     secretAccessKey: '',
     accessMode: 'presigned', // 'presigned'（私有 + URL 签名）或 'public'（公共读）
-    signDays: 1825, // URL 签名有效期（天），OSS V1 签名可以设很久
+    signHours: 24, // URL 签名有效期（小时）。短一点更安全，靠「渲染时签名」兜住体验
+    renderSign: true, // 渲染时重新签名：显示瞬间现签，笔记里存旧签名也不影响
+    autoRefresh: true, // 自动续期：定时把已打开笔记里快过期的链接重签并写回
     publicBaseUrl: '', // 公共读时的前缀，留空则用 endpoint
     pathPrefix: 'obsidian',
     legacyBaseUrl: '', // 旧图床前缀（如雨云），用于「替换旧链接」命令
@@ -695,10 +697,10 @@ async function ossPut(cfg, body, key, contentType, onProgress) {
   }
 }
 
-/** 生成 OSS URL 签名链接（可设很长，例如 5 年） */
+/** 生成 OSS URL 签名链接（有效期按小时，默认 24 小时） */
 async function ossPresign(cfg, key) {
-  const days = Number(cfg.signDays) || 1825;
-  const expires = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(days)) * 86400;
+  const hours = Number(cfg.signHours) || 24;
+  const expires = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(hours)) * 3600;
   const { ak, signature } = await ossSign(cfg, 'GET', '', String(expires), key);
 
   return (
@@ -718,6 +720,16 @@ function ossPublicUrl(cfg, key) {
 function extractOssKey(urlString) {
   const url = new URL(urlString);
   return decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+}
+
+/** 从链接里读 Expires（秒时间戳），读不到返回 0 */
+function parseExpires(urlString) {
+  try {
+    const v = new URL(urlString).searchParams.get('Expires');
+    return v ? Number(v) || 0 : 0;
+  } catch (e) {
+    return 0;
+  }
 }
 
 /** 上传一个 File 到 OSS，返回可直接写进笔记的链接 */
@@ -754,6 +766,25 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
     // 注册设置面板：这样「设置 → 第三方插件」左侧才会出现本插件的入口
     this.addSettingTab(new MultimediaSettingTab(this.app, this));
+
+    // ---- C：渲染时重新签名 ----
+    // 笔记里存的签名可能已经过期，但每次显示时都会现签一个 24 小时的新地址，
+    // 所以只要在 Obsidian 里打开，图片/视频就一直能看。
+    this._signCache = new Map();
+    this.registerMarkdownPostProcessor((el) => {
+      this.upgradeRenderedMedia(el);
+    });
+
+    // ---- B：只对「当前打开着的笔记」做定期检查 ----
+    // 检查的是链接里的 Expires 时间戳（本地判断，不发请求、不产生流量）。
+    this.app.workspace.onLayoutReady(() => {
+      this.refreshOpenNotes();
+    });
+    this.registerInterval(
+      window.setInterval(() => {
+        this.refreshOpenNotes();
+      }, 30 * 60 * 1000)
+    );
 
     // 私有桶（预签名链接）会过期，提供一个命令一次性续期当前笔记里的链接
     this.addCommand({
@@ -794,6 +825,8 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   async saveSettings() {
     await this.saveData(this.settings);
+    // 配置变了（域名/密钥/有效期），之前缓存的签名作废
+    if (this._signCache) this._signCache.clear();
   }
 
   onunload() {
@@ -1248,6 +1281,111 @@ class MultimediaAutoUploadPlugin extends Plugin {
     );
   }
 
+  /* ------------------------- 渲染时签名 / 自动续期 ------------------------- */
+
+  /** 判断 URL 是否属于当前 OSS 配置，是则返回对象 key */
+  ourKeyFromUrl(urlString) {
+    if (!urlString) return null;
+    try {
+      const base = new URL(ossBaseUrl(this.settings.oss));
+      const url = new URL(urlString);
+      if (url.host !== base.host) return null;
+      const key = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+      return key || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** 取一个签名地址（内存缓存；剩余有效期不足 1 小时就重签） */
+  async signedUrlFor(key) {
+    const now = Date.now() / 1000;
+    const hit = this._signCache && this._signCache.get(key);
+    if (hit && hit.exp - now > 3600) return hit.url;
+
+    const url = await ossPresign(this.settings.oss, key);
+    if (!this._signCache) this._signCache = new Map();
+    this._signCache.set(key, { url: url, exp: parseExpires(url) });
+
+    if (this._signCache.size > 800) {
+      const oldest = this._signCache.keys().next().value;
+      this._signCache.delete(oldest);
+    }
+    return url;
+  }
+
+  /** C：把渲染出来的 img/video/audio 的 src 换成现签的地址 */
+  async upgradeRenderedMedia(el) {
+    if (this.settings.provider !== 'oss') return;
+    if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') return;
+    if (this.settings.oss.renderSign === false) return;
+
+    const nodes = el.querySelectorAll('img[src], video[src], audio[src]');
+    for (const node of Array.from(nodes)) {
+      const src = node.getAttribute('src');
+      const key = this.ourKeyFromUrl(src);
+      if (!key) continue;
+      try {
+        const fresh = await this.signedUrlFor(key);
+        if (fresh && fresh !== src) node.setAttribute('src', fresh);
+      } catch (err) {
+        console.error('[multimedia-auto-upload] 渲染时签名失败：', err);
+      }
+    }
+  }
+
+  /** B：把编辑器里「已过期或 1 小时内过期」的链接重签并写回，返回修改条数 */
+  async refreshLinksInEditor(editor) {
+    if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') return 0;
+
+    const text = editor.getValue();
+    const re = /https?:\/\/[^\s)"'<>\]]+/g;
+    const jobs = [];
+    let match;
+
+    while ((match = re.exec(text)) !== null) {
+      const url = match[0];
+      const key = this.ourKeyFromUrl(url);
+      if (!key) continue;
+      const exp = parseExpires(url);
+      if (exp && exp * 1000 - Date.now() > 3600 * 1000) continue; // 还早，跳过
+      jobs.push({ start: match.index, end: match.index + url.length, key: key });
+    }
+
+    if (!jobs.length) return 0;
+
+    for (let i = 0; i < jobs.length; i++) {
+      jobs[i].fresh = await this.signedUrlFor(jobs[i].key);
+    }
+
+    // 从后往前替换，保证前面的偏移量不乱
+    for (let i = jobs.length - 1; i >= 0; i--) {
+      const job = jobs[i];
+      editor.replaceRange(job.fresh, editor.offsetToPos(job.start), editor.offsetToPos(job.end));
+    }
+    return jobs.length;
+  }
+
+  /** B：只处理当前打开着的 Markdown 笔记 */
+  async refreshOpenNotes() {
+    if (this.settings.provider !== 'oss') return;
+    if (this.settings.oss.autoRefresh === false) return;
+    if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') return;
+
+    const leaves = this.app.workspace.getLeavesOfType('markdown');
+    let total = 0;
+    for (let i = 0; i < leaves.length; i++) {
+      const view = leaves[i].view;
+      if (!view || !view.editor) continue;
+      try {
+        total += await this.refreshLinksInEditor(view.editor);
+      } catch (err) {
+        console.error('[multimedia-auto-upload] 自动续期失败：', err);
+      }
+    }
+    if (total > 0) console.info('[multimedia-auto-upload] 已自动续期 ' + total + ' 条链接');
+  }
+
   /* ------------------------- 设置面板用的辅助方法 ------------------------- */
 
   /** 设置面板里的「测试连接」，按当前 provider 分流 */
@@ -1372,16 +1510,36 @@ class MultimediaSettingTab extends PluginSettingTab {
 
       if ((cfg.accessMode || 'presigned') === 'presigned') {
         new Setting(containerEl)
-          .setName('签名有效期（天）')
-          .setDesc('OSS V1 签名可以设很久，默认 1825 天（5 年）。到期后运行命令「重新签发私有链接（当前笔记）」。')
+          .setName('签名有效期（小时）')
+          .setDesc('默认 24 小时。链接很短命，但下面两个开关会让它"用起来不过期"。')
           .addText((text) =>
             text
-              .setValue(String(cfg.signDays || 1825))
+              .setValue(String(cfg.signHours || 24))
               .onChange(async (value) => {
-                const days = parseInt(value, 10);
-                cfg.signDays = isNaN(days) ? 1825 : Math.max(1, days);
+                const hours = parseInt(value, 10);
+                cfg.signHours = isNaN(hours) ? 24 : Math.max(1, hours);
                 await this.plugin.saveSettings();
               })
+          );
+
+        new Setting(containerEl)
+          .setName('渲染时重新签名')
+          .setDesc('显示图片/视频的瞬间现签一个地址，笔记里存的是旧签名也没关系。推荐开启。')
+          .addToggle((tg) =>
+            tg.setValue(cfg.renderSign !== false).onChange(async (value) => {
+              cfg.renderSign = value;
+              await this.plugin.saveSettings();
+            })
+          );
+
+        new Setting(containerEl)
+          .setName('自动续期（打开的笔记）')
+          .setDesc('启动时和每 6 小时，把已打开笔记里快过期的链接重签并写回。只处理打开的笔记，不会扫全仓库。')
+          .addToggle((tg) =>
+            tg.setValue(cfg.autoRefresh !== false).onChange(async (value) => {
+              cfg.autoRefresh = value;
+              await this.plugin.saveSettings();
+            })
           );
       }
 
