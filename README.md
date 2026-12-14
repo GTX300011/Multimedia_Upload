@@ -120,7 +120,7 @@ Open *Settings → Community plugins → Multimedia Auto Upload*.
 | Signature expiry (OSS) | In days, default 1825 (5 years). |
 | Access URL (OSS) | Your custom domain (e.g. `https://cdn.example.com`) or the default bucket domain. |
 | Bucket (OSS) | Still required even with a custom domain, because the signature covers `/bucket/key`. |
-| Legacy base URL (OSS) | Optional. Lets the command `替换旧图床链接（当前笔记）` rewrite old links to the new domain. |
+| Legacy base URL (OSS) | Optional. Enables the commands `替换旧图床链接（当前笔记）` and `替换整个仓库的旧图床链接`, which rewrite old links to the new domain. |
 | Access Key ID / Secret Access Key | Stored as plain text in the plugin's `data.json` — use a scoped, minimal-permission key. |
 | Object name prefix | Folder-like prefix for uploaded objects, default `obsidian`. |
 | Path-style access (S3) | On for MinIO / R2 / B2, off for AWS virtual-host style. |

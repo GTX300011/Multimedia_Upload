@@ -29,7 +29,7 @@
 
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice, requestUrl } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, Modal, requestUrl } = require('obsidian');
 
 /* =============================================================================
  * 一、配置区
@@ -772,6 +772,14 @@ class MultimediaAutoUploadPlugin extends Plugin {
         this.rewriteLegacyLinks(editor);
       },
     });
+
+    this.addCommand({
+      id: 'rewrite-legacy-links-vault',
+      name: '替换整个仓库的旧图床链接',
+      callback: () => {
+        this.rewriteLegacyLinksInVault();
+      },
+    });
   }
 
   /* ------------------------- 设置读写 ------------------------- */
@@ -1107,6 +1115,48 @@ class MultimediaAutoUploadPlugin extends Plugin {
    * 旧链接的路径保持不变（rclone 迁移时保留了目录结构），只换域名并补上新签名。
    */
   async rewriteLegacyLinks(editor) {
+    const content = editor.getValue();
+    const map = await this.buildLegacyMap(content);
+
+    if (!map.length) {
+      new Notice('当前笔记里没有匹配的旧链接（检查设置里的「旧图床前缀」）');
+      return;
+    }
+
+    let updated = content;
+    for (const [from, to] of map) updated = updated.split(from).join(to);
+    editor.setValue(updated);
+    new Notice('已替换 ' + map.length + ' 条旧链接');
+  }
+
+  /** 扫描文本里的旧链接，返回 [旧URL, 新URL] 列表（不修改文本） */
+  async buildLegacyMap(text) {
+    const cfg = this.settings.oss;
+    const legacy = (cfg.legacyBaseUrl || '').trim().replace(/\/+$/, '');
+    if (!legacy) return [];
+
+    const escaped = legacy.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped + '\\/[^\\s)"\'<>\\]]*', 'g');
+    const targets = Array.from(new Set(text.match(re) || []));
+
+    const map = [];
+    for (const oldUrl of targets) {
+      try {
+        const key = decodeURIComponent(oldUrl.slice(legacy.length + 1).split('?')[0]);
+        const newUrl =
+          (cfg.accessMode || 'presigned') === 'public'
+            ? ossPublicUrl(cfg, key)
+            : await ossPresign(cfg, key);
+        if (newUrl && newUrl !== oldUrl) map.push([oldUrl, newUrl]);
+      } catch (err) {
+        console.error('[multimedia-auto-upload] 生成新链接失败：', oldUrl, err);
+      }
+    }
+    return map;
+  }
+
+  /** 全仓库替换：先扫描统计，弹窗确认，再逐个文件改写 */
+  async rewriteLegacyLinksInVault() {
     const cfg = this.settings.oss;
     const legacy = (cfg.legacyBaseUrl || '').trim().replace(/\/+$/, '');
     if (!legacy) {
@@ -1114,42 +1164,88 @@ class MultimediaAutoUploadPlugin extends Plugin {
       return;
     }
 
-    const content = editor.getValue();
+    const files = this.app.vault.getMarkdownFiles();
     const escaped = legacy.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(escaped + '\\/[^\\s)"\'<>\\]]*', 'g');
-    const targets = Array.from(new Set(content.match(re) || []));
 
-    if (!targets.length) {
-      new Notice('当前笔记里没有匹配的旧链接');
+    const scan = new Notice('正在扫描仓库…', 0);
+    const matched = [];
+    let linkCount = 0;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const text = await this.app.vault.cachedRead(files[i]);
+        const found = text.match(re);
+        if (found && found.length) {
+          matched.push(files[i]);
+          linkCount += found.length;
+        }
+        if (i % 20 === 0) scan.setMessage('正在扫描 ' + i + '/' + files.length + '…');
+      }
+    } finally {
+      scan.hide();
+    }
+
+    if (!matched.length) {
+      new Notice('仓库里没有匹配的旧链接');
       return;
     }
 
-    let updated = content;
-    let count = 0;
+    const self = this;
+    new ConfirmModal(
+      this.app,
+      '替换旧图床链接',
+      [
+        '将在 ' + matched.length + ' 个文件里替换约 ' + linkCount + ' 条链接。',
+        '旧前缀：' + legacy,
+        '新地址：' + (cfg.endpoint || '（未设置）'),
+        '这会直接修改笔记内容，建议先备份仓库。',
+      ],
+      () => self.runVaultRewrite(matched)
+    ).open();
+  }
 
-    for (let i = 0; i < targets.length; i++) {
-      const oldUrl = targets[i];
-      try {
-        const key = decodeURIComponent(oldUrl.slice(legacy.length + 1).split('?')[0]);
-        const freshUrl =
-          (cfg.accessMode || 'presigned') === 'public'
-            ? ossPublicUrl(cfg, key)
-            : await ossPresign(cfg, key);
-        if (freshUrl) {
-          updated = updated.split(oldUrl).join(freshUrl);
-          count += 1;
+  async runVaultRewrite(files) {
+    const notice = new Notice('开始替换…', 0);
+    let changedFiles = 0;
+    let changedLinks = 0;
+    let failed = 0;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        notice.setMessage('替换中 (' + (i + 1) + '/' + files.length + ')：' + file.name);
+        try {
+          const text = await this.app.vault.read(file);
+          const map = await this.buildLegacyMap(text);
+          if (!map.length) continue;
+
+          const apply = (data) => {
+            let out = data;
+            for (const [from, to] of map) out = out.split(from).join(to);
+            return out;
+          };
+
+          if (typeof this.app.vault.process === 'function') {
+            await this.app.vault.process(file, apply);
+          } else {
+            await this.app.vault.modify(file, apply(text));
+          }
+
+          changedFiles += 1;
+          changedLinks += map.length;
+        } catch (err) {
+          failed += 1;
+          console.error('[multimedia-auto-upload] 替换失败：', file.path, err);
         }
-      } catch (err) {
-        console.error('[multimedia-auto-upload] 替换失败：', oldUrl, err);
       }
+    } finally {
+      notice.hide();
     }
 
-    if (count > 0) {
-      editor.setValue(updated);
-      new Notice('已替换 ' + count + ' 条旧链接');
-    } else {
-      new Notice('没有链接被替换');
-    }
+    new Notice(
+      '完成：' + changedFiles + ' 个文件，' + changedLinks + ' 条链接' + (failed ? '，失败 ' + failed + ' 个' : '')
+    );
   }
 
   /* ------------------------- 设置面板用的辅助方法 ------------------------- */
@@ -1506,6 +1602,41 @@ class MultimediaSettingTab extends PluginSettingTab {
         '把文件保存到本地，插入 ![[路径]]，行为和原生一致。',
       cls: 'setting-item-description',
     });
+  }
+}
+
+/* =============================================================================
+ * 六、确认弹窗（全仓库替换前的人工确认）
+ * ========================================================================== */
+
+class ConfirmModal extends Modal {
+  constructor(app, title, lines, onConfirm) {
+    super(app);
+    this.titleText = title;
+    this.lines = lines || [];
+    this.onConfirm = onConfirm;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h3', { text: this.titleText });
+    this.lines.forEach((line) => contentEl.createEl('p', { text: line }));
+
+    new Setting(contentEl)
+      .addButton((btn) => btn.setButtonText('取消').onClick(() => this.close()))
+      .addButton((btn) =>
+        btn
+          .setButtonText('开始替换')
+          .setCta()
+          .onClick(() => {
+            this.close();
+            this.onConfirm();
+          })
+      );
+  }
+
+  onClose() {
+    this.contentEl.empty();
   }
 }
 

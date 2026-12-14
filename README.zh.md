@@ -116,7 +116,7 @@ git clone https://github.com/GTX300011/Multimedia_Upload.git multimedia-auto-upl
 | 签名有效期（OSS） | 天数，默认 1825（5 年） |
 | 访问地址（OSS） | 自定义域名，如 `https://cdn.example.com` |
 | Bucket（OSS） | 即使走自定义域名也要填，签名里包含 `/桶名/key` |
-| 旧图床前缀（OSS） | 可选，用于「替换旧图床链接」命令 |
+| 旧图床前缀（OSS） | 可选，用于「替换旧图床链接（当前笔记）」和「替换整个仓库的旧图床链接」两个命令 |
 | Access Key ID / Secret Access Key | 明文保存在 `data.json`，请使用权限最小的密钥 |
 | 对象名前缀 | 相当于目录，默认 `obsidian` |
 | Path-style 访问（S3） | MinIO / R2 / B2 开启；AWS S3 可关闭 |
