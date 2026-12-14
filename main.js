@@ -654,17 +654,27 @@ function xhrSend(method, url, headers, body, onProgress) {
   });
 }
 
-async function ossPut(cfg, body, key, contentType, onProgress) {
-  const url = ossUrl(cfg, key);
-  const date = new Date().toUTCString();
-  const type = contentType || 'application/octet-stream';
-  const { ak, signature } = await ossSign(cfg, 'PUT', type, date, key);
+/**
+ * 生成 PUT 的预签名 URL。
+ * 为什么不用 Authorization + Date 头：Date 在浏览器的「禁止设置的请求头」名单里，
+ * XHR 会静默丢掉它，OSS 就会报 `requires a valid Date`。改成 URL 签名后，
+ * 请求只需要 Content-Type，XHR 才能正常上传并给出进度。
+ */
+async function ossPresignPut(cfg, key, contentType, expiresSeconds) {
+  const expires = Math.floor(Date.now() / 1000) + Math.max(60, expiresSeconds || 3600);
+  const { ak, signature } = await ossSign(cfg, 'PUT', contentType, String(expires), key);
+  return (
+    ossUrl(cfg, key) +
+    '?OSSAccessKeyId=' + encodeURIComponent(ak) +
+    '&Expires=' + expires +
+    '&Signature=' + encodeURIComponent(signature)
+  );
+}
 
-  const headers = {
-    'Content-Type': type,
-    Date: date,
-    Authorization: 'OSS ' + ak + ':' + signature,
-  };
+async function ossPut(cfg, body, key, contentType, onProgress) {
+  const type = contentType || 'application/octet-stream';
+  const url = await ossPresignPut(cfg, key, type, 3600);
+  const headers = { 'Content-Type': type };
 
   // 1) 优先 XHR（有进度条）
   if (typeof XMLHttpRequest !== 'undefined') {
