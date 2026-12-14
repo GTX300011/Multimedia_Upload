@@ -12,7 +12,7 @@ Upload audio, video, and images to a local [PicList](https://piclist.cn/) instan
 
 > **Not a replacement for Image Auto Upload.** This plugin adds audio and video support to the PicList workflow. When both plugins are enabled, images stay with [Image Auto Upload](https://github.com/renmu123/obsidian-image-auto-upload-plugin) and only audio/video files are uploaded here — no duplicate uploads.
 
-> **Desktop only** (`isDesktopOnly: true`), because the plugin talks to a service on `127.0.0.1`.
+> **Works on desktop and mobile.** The PicList backend needs `127.0.0.1` and is therefore desktop-only; the built-in S3 and Alibaba Cloud OSS backends work on mobile too.
 
 ## How it works with Image Auto Upload
 
@@ -35,6 +35,9 @@ Both plugins use different ids (`obsidian-image-auto-upload-plugin` vs `multimed
 - **Large file friendly.** Files are sent with Obsidian's `requestUrl` (Electron `net`, no CORS limits) as a hand-built `multipart/form-data` body in an `ArrayBuffer` — never through `fetch`.
 - **Two upload paths.** Multipart first; if that fails and the file has a local path (files dropped from the file manager), PicList is asked to read the path directly with `{ "list": ["C:\\...\\a.mp4"] }`.
 - **Built-in S3 upload.** AWS S3, Cloudflare R2, MinIO and Backblaze B2 work without PicList: the plugin signs requests with AWS Signature V4 itself. Choose permanent links for public buckets, or presigned links for private ones.
+- **Built-in Alibaba Cloud OSS upload.** Native OSS signature V1, so links keep working on your custom domain and can stay valid for years.
+- **Real upload progress.** Files are sent with `XMLHttpRequest` so the notice shows a percentage; if the bucket has no CORS rule, it silently falls back to `requestUrl`.
+- **Unique object names.** Uploads are stored as `20261214-164649-image-a1b2.png`, so pasting the same screenshot twice never overwrites the earlier one.
 - **Graceful failure.** If PicList is not running or the upload fails, a notice is shown and the file is saved locally using Obsidian's *Default location for new attachments* setting, with a `![[path]]` embed — the same behaviour as Obsidian itself.
 - **Ctrl / Cmd + drop** skips the upload and saves the file locally.
 - **Mixed file types** (for example an image plus a PDF) are left to Obsidian entirely, so unsupported files are never swallowed.
@@ -66,6 +69,13 @@ Pick one upload backend in the settings.
 - Credentials with object write permission for one bucket.
 - Public links: enable public read on the bucket, or put a CDN in front and fill in the public URL prefix.
 - Private links: the plugin inserts **presigned URLs** (AWS SigV4, valid for at most 7 days). Run the command `重新签发私有链接（当前笔记）` (refresh presigned links in the current note) to renew them.
+
+**Alibaba Cloud OSS (native, built in)**
+
+- Uses OSS signature V1, so links do **not** depend on the host: the same signed URL works on the default endpoint and on your custom domain.
+- Set the access URL to your custom domain (for example `https://cdn.example.com`), the bucket name, and a RAM AccessKey that can `PutObject`/`GetObject` on that bucket.
+- Private links can be signed for years (default 1825 days). Public read works too if the bucket allows anonymous GET.
+- Uploads show a real progress percentage via `XMLHttpRequest`; if CORS is not configured on the bucket it falls back to `requestUrl` without a progress bar.
 
 ## Installation
 
@@ -100,20 +110,25 @@ Open *Settings → Community plugins → Multimedia Auto Upload*.
 
 | Setting | Description |
 | --- | --- |
-| Upload provider | `PicList` (local service) or `S3` (built into the plugin). |
+| Upload provider | `PicList` (local service), `S3` or `Alibaba OSS` (both built into the plugin). |
 | PicList endpoint | Defaults to `http://127.0.0.1:36677/upload`. Changes apply immediately. |
 | Access mode (S3) | `public` inserts permanent links; `presigned` inserts key-signed links for private buckets. |
 | Presign expiry (S3) | 1–7 days, the SigV4 maximum. |
 | Public URL prefix (S3) | For example `https://cdn.example.com` or `https://pub-xxxx.r2.dev`. |
 | Endpoint / Region / Bucket | Standard S3 settings. R2 uses `auto` as region. |
+| Access mode (OSS) | `private` uses OSS URL signature V1; `public` inserts plain links. |
+| Signature expiry (OSS) | In days, default 1825 (5 years). |
+| Access URL (OSS) | Your custom domain (e.g. `https://cdn.example.com`) or the default bucket domain. |
+| Bucket (OSS) | Still required even with a custom domain, because the signature covers `/bucket/key`. |
+| Legacy base URL (OSS) | Optional. Lets the command `替换旧图床链接（当前笔记）` rewrite old links to the new domain. |
 | Access Key ID / Secret Access Key | Stored as plain text in the plugin's `data.json` — use a scoped, minimal-permission key. |
 | Object name prefix | Folder-like prefix for uploaded objects, default `obsidian`. |
-| Path-style access | On for MinIO / R2 / B2, off for AWS virtual-host style. |
+| Path-style access (S3) | On for MinIO / R2 / B2, off for AWS virtual-host style. |
 | Image mode | `auto` (coexist with Image Auto Upload), `always` (upload images here), `never` (audio/video only). |
-| Test | PicList: heartbeat request. S3: uploads a tiny test object to verify endpoint, region, key and permissions. |
+| Test | Uploads a tiny test object to verify the endpoint, key and permissions. |
 | Reset | Restores the default settings. |
 
-> **Private buckets:** a browser or Electron webview cannot send credentials when loading `<img src>`, so a private bucket can only be exposed through presigned URLs, which expire (7 days max). For permanently working links, either enable public read, put a CDN/gateway with a token in front of the bucket, or run the refresh command after the links expire.
+> **Private buckets:** a browser or Electron webview cannot send credentials when loading `<img src>`, so a private bucket can only be exposed through signed URLs. S3/SigV4 signatures expire after at most 7 days; OSS V1 signatures can be valid for years. For permanently working links, either enable public read, put a CDN/gateway with a token in front of the bucket, or run the refresh command after the links expire.
 
 ## Privacy and network access
 

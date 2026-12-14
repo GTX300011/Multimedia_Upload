@@ -37,12 +37,24 @@ const { Plugin, PluginSettingTab, Setting, Notice, requestUrl } = require('obsid
  * ========================================================================== */
 
 const DEFAULT_SETTINGS = {
-  // 上传方式：'piclist'（本地 PicList 服务）或 's3'（内置 S3 兼容存储上传）
+  // 上传方式：'piclist'（本地服务）/ 's3'（S3 兼容存储）/ 'oss'（阿里云 OSS 原生）
   provider: 'piclist',
   // PicList 本地服务地址（默认端口 36677）
   uploadUrl: 'http://127.0.0.1:36677/upload',
   // 图片处理策略，见下方注释
   imageMode: 'auto',
+  // 阿里云 OSS 原生配置（provider === 'oss'）
+  oss: {
+    endpoint: '', // 自定义域名或默认访问域名，例：https://cdn.example.com
+    bucket: '', // 桶名，签名时要用（即使走自定义域名也要填）
+    accessKeyId: '',
+    secretAccessKey: '',
+    accessMode: 'presigned', // 'presigned'（私有 + URL 签名）或 'public'（公共读）
+    signDays: 1825, // URL 签名有效期（天），OSS V1 签名可以设很久
+    publicBaseUrl: '', // 公共读时的前缀，留空则用 endpoint
+    pathPrefix: 'obsidian',
+    legacyBaseUrl: '', // 旧图床前缀（如雨云），用于「替换旧链接」命令
+  },
   // S3 兼容存储配置（provider === 's3' 时使用）
   s3: {
     endpoint: '', // 例：https://<accountid>.r2.cloudflarestorage.com 或 http://127.0.0.1:9000
@@ -158,14 +170,26 @@ function collectFiles(data) {
 
 /** 生成上传用的文件名：补扩展名 + 去掉会破坏 multipart 头的字符 */
 function makeFileName(file, index) {
-  let name = ((file && file.name) || '').trim();
-  if (!name) name = 'pasted-' + Date.now() + '-' + (index + 1);
-
-  if (!getExtension(name)) {
-    const ext = MIME_EXT[((file && file.type) || '').toLowerCase()] || '';
-    if (ext) name += ext;
+  // 统一生成「时间戳 + 原文件名(ASCII) + 随机串」的对象名：
+  //  1) 连续粘贴同名截图（都叫 image.png）不会互相覆盖；
+  //  2) 全 ASCII，规避 OSS 签名对非 ASCII 路径的编码差异。
+  const original = ((file && file.name) || '').trim();
+  let ext = getExtension(original);
+  if (!ext) {
+    ext = (MIME_EXT[((file && file.type) || '').toLowerCase()] || '').replace(/^\./, '');
   }
-  return name.replace(/["\r\n]/g, '_');
+
+  let base = original.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_-]+/g, '').slice(0, 24);
+  if (!base) base = 'media';
+
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp =
+    now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) +
+    '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds());
+  const rand = Math.random().toString(36).slice(2, 6);
+
+  return stamp + '-' + base + '-' + rand + (ext ? '.' + ext : '');
 }
 
 /** 同一批文件重名时追加 -2、-3，避免云端互相覆盖 */
@@ -212,6 +236,8 @@ function buildMarkup(kind, url) {
 function getLocalPathOfFile(file) {
   try {
     if (file && typeof file.path === 'string' && file.path) return file.path;
+    // 手机端没有 require / electron，直接跳过
+    if (typeof require !== 'function') return '';
     const { webUtils } = require('electron');
     if (webUtils && typeof webUtils.getPathForFile === 'function') {
       return webUtils.getPathForFile(file) || '';
@@ -541,6 +567,159 @@ async function uploadToS3(cfg, file, fileName) {
 }
 
 /* =============================================================================
+ * 三·C、阿里云 OSS 原生上传（V1 签名）
+ *   - 上传：PUT + Authorization: OSS AK:base64(HMAC-SHA1(...))
+ *   - 读取：URL 签名（不含 Host，默认域名和自定义域名通用），有效期可设几年
+ *   - 进度：优先用 XMLHttpRequest 拿 upload.onprogress，失败自动回退 requestUrl
+ * ========================================================================== */
+
+function bytesToBase64(bytes) {
+  let str = '';
+  for (let i = 0; i < bytes.length; i++) str += String.fromCharCode(bytes[i]);
+  return btoa(str);
+}
+
+async function hmacSha1Base64(secret, message) {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-1' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return bytesToBase64(new Uint8Array(sig));
+}
+
+function ossBaseUrl(cfg) {
+  let endpoint = (cfg.endpoint || '').trim().replace(/\/+$/, '');
+  if (!endpoint) throw new Error('未填写 OSS 访问地址');
+  if (!/^https?:\/\//i.test(endpoint)) endpoint = 'https://' + endpoint;
+  return endpoint;
+}
+
+function ossObjectKey(cfg, fileName) {
+  const prefix = (cfg.pathPrefix || '').trim().replace(/^\/+|\/+$/g, '');
+  return prefix ? prefix + '/' + fileName : fileName;
+}
+
+function ossUrl(cfg, key) {
+  return ossBaseUrl(cfg) + '/' + encodeS3Path(key);
+}
+
+/**
+ * V1 签名：Signature = base64(HMAC-SHA1(SK, VERB + "\n" + MD5 + "\n" + ContentType + "\n" + Date/Expires + "\n" + "/bucket/key"))
+ * 注意：签名里不含 Host，所以同一个签名在默认域名和自定义域名下都有效。
+ */
+async function ossSign(cfg, verb, contentType, dateOrExpires, key) {
+  const bucket = (cfg.bucket || '').trim();
+  if (!bucket) throw new Error('未填写 Bucket');
+  const ak = (cfg.accessKeyId || '').trim();
+  const sk = (cfg.secretAccessKey || '').trim();
+  if (!ak || !sk) throw new Error('未填写 AccessKey ID / Secret');
+
+  const stringToSign = verb + '\n\n' + (contentType || '') + '\n' + dateOrExpires + '\n/' + bucket + '/' + key;
+  return { ak, signature: await hmacSha1Base64(sk, stringToSign) };
+}
+
+function extractOssError(text) {
+  if (!text) return '';
+  const m = /<Message>([\s\S]*?)<\/Message>/i.exec(text) || /<Code>([\s\S]*?)<\/Code>/i.exec(text);
+  return m ? '：' + m[1].trim() : '';
+}
+
+/** XHR 上传：能拿到真实进度；失败时抛出 __fallback，交给 requestUrl 重试 */
+function xhrSend(method, url, headers, body, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    Object.keys(headers).forEach((name) => xhr.setRequestHeader(name, headers[name]));
+
+    if (onProgress && xhr.upload) {
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) onProgress(evt.loaded / evt.total);
+      };
+    }
+
+    xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText || '' });
+    const fail = (message) => {
+      const err = new Error(message);
+      err.__fallback = true;
+      reject(err);
+    };
+    xhr.onerror = () => fail('XHR 网络错误（可能是 CORS 未配置）');
+    xhr.ontimeout = () => fail('XHR 超时');
+
+    xhr.send(body);
+  });
+}
+
+async function ossPut(cfg, body, key, contentType, onProgress) {
+  const url = ossUrl(cfg, key);
+  const date = new Date().toUTCString();
+  const type = contentType || 'application/octet-stream';
+  const { ak, signature } = await ossSign(cfg, 'PUT', type, date, key);
+
+  const headers = {
+    'Content-Type': type,
+    Date: date,
+    Authorization: 'OSS ' + ak + ':' + signature,
+  };
+
+  // 1) 优先 XHR（有进度条）
+  if (typeof XMLHttpRequest !== 'undefined') {
+    try {
+      const res = await xhrSend('PUT', url, headers, body, onProgress);
+      if (res.status >= 200 && res.status < 300) return;
+      throw new Error('OSS 上传失败（HTTP ' + res.status + '）' + extractOssError(res.text));
+    } catch (err) {
+      if (!err || !err.__fallback) throw err; // 签名/权限错误直接抛，不做无意义重试
+      // 否则（CORS / 网络）落到下面用 requestUrl 再试一次
+    }
+  }
+
+  // 2) 回退：requestUrl（无进度，但不受 CORS 限制）
+  const res = await requestUrl({ url, method: 'PUT', headers, body, throw: false });
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error('OSS 上传失败（HTTP ' + res.status + '）' + extractOssError(res.text));
+  }
+}
+
+/** 生成 OSS URL 签名链接（可设很长，例如 5 年） */
+async function ossPresign(cfg, key) {
+  const days = Number(cfg.signDays) || 1825;
+  const expires = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(days)) * 86400;
+  const { ak, signature } = await ossSign(cfg, 'GET', '', String(expires), key);
+
+  return (
+    ossUrl(cfg, key) +
+    '?OSSAccessKeyId=' + encodeURIComponent(ak) +
+    '&Expires=' + expires +
+    '&Signature=' + encodeURIComponent(signature)
+  );
+}
+
+function ossPublicUrl(cfg, key) {
+  const base = ((cfg.publicBaseUrl || '').trim() || ossBaseUrl(cfg)).replace(/\/+$/, '');
+  return base + '/' + encodeS3Path(key);
+}
+
+/** 从 OSS 链接反推对象 key（路径去掉开头的 /） */
+function extractOssKey(urlString) {
+  const url = new URL(urlString);
+  return decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+}
+
+/** 上传一个 File 到 OSS，返回可直接写进笔记的链接 */
+async function uploadToOss(cfg, file, fileName, onProgress) {
+  const key = ossObjectKey(cfg, fileName);
+  await ossPut(cfg, await file.arrayBuffer(), key, file.type, onProgress);
+
+  if ((cfg.accessMode || 'presigned') === 'public') return ossPublicUrl(cfg, key);
+  return ossPresign(cfg, key);
+}
+
+/* =============================================================================
  * 四、插件主体
  * ========================================================================== */
 
@@ -574,15 +753,25 @@ class MultimediaAutoUploadPlugin extends Plugin {
         this.refreshPresignedLinks(editor);
       },
     });
+
+    // 把旧的图床链接（如雨云）换成 OSS 链接，需要先在设置里填「旧图床前缀」
+    this.addCommand({
+      id: 'rewrite-legacy-links',
+      name: '替换旧图床链接（当前笔记）',
+      editorCallback: (editor) => {
+        this.rewriteLegacyLinks(editor);
+      },
+    });
   }
 
   /* ------------------------- 设置读写 ------------------------- */
 
   async loadSettings() {
     const data = (await this.loadData()) || {};
-    // Object.assign 到新对象，避免缺字段时把默认值对象本身改掉；s3 要单独深合并
+    // Object.assign 到新对象，避免缺字段时把默认值对象本身改掉；嵌套对象要单独深合并
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
     this.settings.s3 = Object.assign({}, DEFAULT_SETTINGS.s3, data.s3 || {});
+    this.settings.oss = Object.assign({}, DEFAULT_SETTINGS.oss, data.oss || {});
   }
 
   async saveSettings() {
@@ -733,10 +922,20 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
         let url = null;
         let lastError = null;
+        const prefixText = '正在上传 (' + (i + 1) + '/' + total + ')：' + task.name;
 
-        // 按当前 provider 上传（PicList 或内置 S3）
+        // 进度回调：XHR 会高频触发，做一点节流，避免 Notice 刷新太频繁
+        let lastPct = -1;
+        const onProgress = (ratio) => {
+          const pct = Math.round(ratio * 100);
+          if (pct === lastPct) return;
+          lastPct = pct;
+          notice.setMessage(prefixText + '　' + pct + '%');
+        };
+
+        // 按当前 provider 上传（PicList / S3 / 阿里云 OSS）
         try {
-          url = await this.uploadFile(task.file, task.name);
+          url = await this.uploadFile(task.file, task.name, onProgress);
         } catch (err) {
           lastError = err;
           // 只有 PicList 模式才有「让 PicList 直接读本地路径」的兜底
@@ -830,8 +1029,11 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   /* ------------------------- 上传分发 ------------------------- */
 
-  /** 按当前 provider 上传，返回可直接写进笔记的链接 */
-  async uploadFile(file, fileName) {
+  /** 按当前 provider 上传，返回可直接写进笔记的链接；onProgress 用于进度条 */
+  async uploadFile(file, fileName, onProgress) {
+    if (this.settings.provider === 'oss') {
+      return uploadToOss(this.settings.oss, file, fileName, onProgress);
+    }
     if (this.settings.provider === 's3') {
       return uploadToS3(this.settings.s3, file, fileName);
     }
@@ -839,18 +1041,20 @@ class MultimediaAutoUploadPlugin extends Plugin {
   }
 
   /**
-   * 私有桶续期：预签名链接最长 7 天，这个命令把当前笔记里
-   * 带 X-Amz-Signature 的链接重新签一遍（对象 key 从原链接反推）。
+   * 私有链接续期（S3 预签名 / OSS URL 签名）：
+   * 扫描当前笔记里的签名链接，反推对象 key 后重新签发，再整体替换。
    */
   async refreshPresignedLinks(editor) {
-    if (this.settings.provider !== 's3') {
-      new Notice('当前上传方式不是 S3');
+    const provider = this.settings.provider;
+    if (provider !== 's3' && provider !== 'oss') {
+      new Notice('当前上传方式不需要续期');
       return;
     }
 
     const content = editor.getValue();
     const found = content.match(/https?:\/\/[^\s)"'<>\]]+/g) || [];
-    const targets = Array.from(new Set(found)).filter((u) => u.indexOf('X-Amz-Signature=') !== -1);
+    const marker = provider === 'oss' ? 'OSSAccessKeyId=' : 'X-Amz-Signature=';
+    const targets = Array.from(new Set(found)).filter((u) => u.indexOf(marker) !== -1);
 
     if (!targets.length) {
       new Notice('当前笔记里没有需要续期的私有链接');
@@ -863,9 +1067,15 @@ class MultimediaAutoUploadPlugin extends Plugin {
     for (let i = 0; i < targets.length; i++) {
       const oldUrl = targets[i];
       try {
-        const key = extractKeyFromUrl(this.settings.s3, oldUrl);
-        const freshUrl = await s3PresignGet(this.settings.s3, key, presignSeconds(this.settings.s3));
-        if (freshUrl !== oldUrl) {
+        let freshUrl;
+        if (provider === 'oss') {
+          const key = extractOssKey(oldUrl);
+          freshUrl = await ossPresign(this.settings.oss, key);
+        } else {
+          const key = extractKeyFromUrl(this.settings.s3, oldUrl);
+          freshUrl = await s3PresignGet(this.settings.s3, key, presignSeconds(this.settings.s3));
+        }
+        if (freshUrl && freshUrl !== oldUrl) {
           updated = updated.split(oldUrl).join(freshUrl);
           count += 1;
         }
@@ -882,10 +1092,61 @@ class MultimediaAutoUploadPlugin extends Plugin {
     }
   }
 
+  /**
+   * 把笔记里的旧图床链接（例如雨云）批量换成 OSS 链接。
+   * 旧链接的路径保持不变（rclone 迁移时保留了目录结构），只换域名并补上新签名。
+   */
+  async rewriteLegacyLinks(editor) {
+    const cfg = this.settings.oss;
+    const legacy = (cfg.legacyBaseUrl || '').trim().replace(/\/+$/, '');
+    if (!legacy) {
+      new Notice('请先在设置里填写「旧图床前缀」');
+      return;
+    }
+
+    const content = editor.getValue();
+    const escaped = legacy.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped + '\\/[^\\s)"\'<>\\]]*', 'g');
+    const targets = Array.from(new Set(content.match(re) || []));
+
+    if (!targets.length) {
+      new Notice('当前笔记里没有匹配的旧链接');
+      return;
+    }
+
+    let updated = content;
+    let count = 0;
+
+    for (let i = 0; i < targets.length; i++) {
+      const oldUrl = targets[i];
+      try {
+        const key = decodeURIComponent(oldUrl.slice(legacy.length + 1).split('?')[0]);
+        const freshUrl =
+          (cfg.accessMode || 'presigned') === 'public'
+            ? ossPublicUrl(cfg, key)
+            : await ossPresign(cfg, key);
+        if (freshUrl) {
+          updated = updated.split(oldUrl).join(freshUrl);
+          count += 1;
+        }
+      } catch (err) {
+        console.error('[multimedia-auto-upload] 替换失败：', oldUrl, err);
+      }
+    }
+
+    if (count > 0) {
+      editor.setValue(updated);
+      new Notice('已替换 ' + count + ' 条旧链接');
+    } else {
+      new Notice('没有链接被替换');
+    }
+  }
+
   /* ------------------------- 设置面板用的辅助方法 ------------------------- */
 
   /** 设置面板里的「测试连接」，按当前 provider 分流 */
   async testConnection() {
+    if (this.settings.provider === 'oss') return this.testOss();
     if (this.settings.provider === 's3') return this.testS3();
     return this.testPicList();
   }
@@ -931,6 +1192,19 @@ class MultimediaAutoUploadPlugin extends Plugin {
       return { ok: false, message: (err && err.message) || 'S3 上传失败' };
     }
   }
+
+  /** OSS：同样上传一个几十字节的测试对象，验证签名、桶名、写权限 */
+  async testOss() {
+    try {
+      const cfg = this.settings.oss;
+      const key = ossObjectKey(cfg, '_connectivity-test-' + Date.now() + '.txt');
+      const body = new TextEncoder().encode('multimedia-auto-upload connectivity test').buffer;
+      await ossPut(cfg, body, key, 'text/plain');
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, message: (err && err.message) || 'OSS 上传失败' };
+    }
+  }
 }
 
 /* =============================================================================
@@ -952,15 +1226,17 @@ class MultimediaSettingTab extends PluginSettingTab {
     // 说明：设置页不加大标题（Obsidian 评审规范：只有一个分组时不要加顶层标题）
     const s = this.plugin.settings;
     const isS3 = s.provider === 's3';
+    const isOss = s.provider === 'oss';
 
     // ---- 1. 上传方式 ----
     new Setting(containerEl)
       .setName('上传方式')
-      .setDesc('PicList：调用本机 PicList 服务（支持它的全部图床）。S3 兼容存储：插件内置上传，直接写入你的 S3 / R2 / MinIO 桶。')
+      .setDesc('PicList：调用本机 PicList 服务。S3 兼容存储：内置上传，支持 S3 / R2 / MinIO。阿里云 OSS：原生 V1 签名，支持自定义域名和长有效期链接。')
       .addDropdown((dd) =>
         dd
           .addOption('piclist', 'PicList 本地服务')
           .addOption('s3', 'S3 兼容存储（内置上传）')
+          .addOption('oss', '阿里云 OSS（原生签名）')
           .setValue(s.provider)
           .onChange(async (value) => {
             s.provider = value;
@@ -970,7 +1246,67 @@ class MultimediaSettingTab extends PluginSettingTab {
       );
 
     // ---- 2. 上传目标配置 ----
-    if (isS3) {
+    if (isOss) {
+      const cfg = s.oss;
+
+      new Setting(containerEl)
+        .setName('访问方式')
+        .setDesc('私有：用 V1 URL 签名访问，桶保持私有。公开读：桶允许匿名读，链接不带签名。')
+        .addDropdown((dd) =>
+          dd
+            .addOption('presigned', '私有（URL 签名）')
+            .addOption('public', '公开读（永久链接）')
+            .setValue(cfg.accessMode || 'presigned')
+            .onChange(async (value) => {
+              cfg.accessMode = value;
+              await this.plugin.saveSettings();
+              this.display();
+            })
+        );
+
+      if ((cfg.accessMode || 'presigned') === 'presigned') {
+        new Setting(containerEl)
+          .setName('签名有效期（天）')
+          .setDesc('OSS V1 签名可以设很久，默认 1825 天（5 年）。到期后运行命令「重新签发私有链接（当前笔记）」。')
+          .addText((text) =>
+            text
+              .setValue(String(cfg.signDays || 1825))
+              .onChange(async (value) => {
+                const days = parseInt(value, 10);
+                cfg.signDays = isNaN(days) ? 1825 : Math.max(1, days);
+                await this.plugin.saveSettings();
+              })
+          );
+      }
+
+      const addOssText = (key, name, desc, placeholder, password) => {
+        new Setting(containerEl)
+          .setName(name)
+          .setDesc(desc)
+          .addText((text) => {
+            if (password) text.inputEl.type = 'password';
+            text
+              .setPlaceholder(placeholder || '')
+              .setValue(cfg[key] || '')
+              .onChange(async (value) => {
+                cfg[key] = (value || '').trim();
+                await this.plugin.saveSettings();
+              });
+          });
+      };
+
+      addOssText('endpoint', '访问地址', '自定义域名或默认域名，例：https://cdn.example.com；上传和读取都用它。', 'https://...');
+      addOssText('bucket', 'Bucket', '桶名。即使是自定义域名，签名里也需要它。', 'my-bucket');
+      addOssText('accessKeyId', 'Access Key ID', 'RAM 子账号的 AccessKey', '');
+      addOssText('secretAccessKey', 'Access Key Secret', '明文保存在 data.json，请用最小权限的密钥', '', true);
+      addOssText('pathPrefix', '对象名前缀', '相当于目录，默认 obsidian', 'obsidian');
+
+      if ((cfg.accessMode || 'presigned') === 'public') {
+        addOssText('publicBaseUrl', '公开访问前缀', '留空则使用上面的访问地址', 'https://cdn.example.com');
+      }
+
+      addOssText('legacyBaseUrl', '旧图床前缀（可选）', '用于「替换旧图床链接」命令，例如 https://old-cdn.example.com', 'https://old.example.com');
+    } else if (isS3) {
       const cfg = s.s3;
 
       // 访问方式：公开读 / 私有（预签名）
@@ -1101,7 +1437,11 @@ class MultimediaSettingTab extends PluginSettingTab {
     const status = [
       officialEnabled ? '官方 Image Auto Upload：已启用' : '官方 Image Auto Upload：未启用',
       handlesImages ? '图片：由本插件上传' : '图片：不由本插件上传',
-      isS3 ? '音频 / 视频：上传到 S3（' + (s.s3.bucket || '未配置桶') + '）' : '音频 / 视频：上传到 PicList',
+      isOss
+        ? '音频 / 视频：上传到 OSS（' + (s.oss.bucket || '未配置桶') + '）'
+        : isS3
+        ? '音频 / 视频：上传到 S3（' + (s.s3.bucket || '未配置桶') + '）'
+        : '音频 / 视频：上传到 PicList',
     ];
 
     new Setting(containerEl).setName('当前生效状态').setDesc(status.join(' · '));
@@ -1109,7 +1449,13 @@ class MultimediaSettingTab extends PluginSettingTab {
     // ---- 5. 测试连接 ----
     new Setting(containerEl)
       .setName('测试连接')
-      .setDesc(isS3 ? '真实上传一个几十字节的测试对象，验证 Endpoint、Region、密钥和写权限。' : '向 PicList 发一次心跳请求，确认服务是否在运行。')
+      .setDesc(
+        isOss
+          ? '真实上传一个几十字节的测试对象，验证访问地址、桶名、密钥和写权限。'
+          : isS3
+          ? '真实上传一个几十字节的测试对象，验证 Endpoint、Region、密钥和写权限。'
+          : '向 PicList 发一次心跳请求，确认服务是否在运行。'
+      )
       .addButton((btn) =>
         btn
           .setButtonText('测试')

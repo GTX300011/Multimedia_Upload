@@ -1,10 +1,10 @@
 {
   "id": "multimedia-auto-upload",
   "name": "Multimedia Auto Upload",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "minAppVersion": "1.4.0",
   "description": "Upload audio and video to PicList when pasting or dropping files, and insert the cloud links. Leaves images to Image Auto Upload when both are enabled.",
   "author": "GTX300011",
   "authorUrl": "https://github.com/GTX300011",
-  "isDesktopOnly": true
+  "isDesktopOnly": false
 }
