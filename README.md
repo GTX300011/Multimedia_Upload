@@ -34,6 +34,7 @@ Both plugins use different ids (`obsidian-image-auto-upload-plugin` vs `multimed
 - **Placeholder based insertion.** A temporary `![Uploading...xxxx]()` marker is inserted immediately, then replaced by the final markup once the upload finishes. Moving the cursor, typing, or switching files during the upload cannot misplace the link, and multiple files keep their order.
 - **Large file friendly.** Files are sent with Obsidian's `requestUrl` (Electron `net`, no CORS limits) as a hand-built `multipart/form-data` body in an `ArrayBuffer` — never through `fetch`.
 - **Two upload paths.** Multipart first; if that fails and the file has a local path (files dropped from the file manager), PicList is asked to read the path directly with `{ "list": ["C:\\...\\a.mp4"] }`.
+- **Built-in S3 upload.** AWS S3, Cloudflare R2, MinIO and Backblaze B2 work without PicList: the plugin signs requests with AWS Signature V4 itself. Choose permanent links for public buckets, or presigned links for private ones.
 - **Graceful failure.** If PicList is not running or the upload fails, a notice is shown and the file is saved locally using Obsidian's *Default location for new attachments* setting, with a `![[path]]` embed — the same behaviour as Obsidian itself.
 - **Ctrl / Cmd + drop** skips the upload and saves the file locally.
 - **Mixed file types** (for example an image plus a PDF) are left to Obsidian entirely, so unsupported files are never swallowed.
@@ -51,9 +52,20 @@ Detection uses the file extension first, then the MIME type. To add a format, ed
 
 ## Requirements
 
+Pick one upload backend in the settings.
+
+**PicList (default)**
+
 1. Install and run [PicList](https://piclist.cn/).
 2. Configure at least one image host in PicList.
 3. Make sure PicList's built-in server is running at `http://127.0.0.1:36677/upload`.
+
+**S3-compatible storage (built in, no external app)**
+
+- AWS S3, Cloudflare R2, MinIO or Backblaze B2.
+- Credentials with object write permission for one bucket.
+- Public links: enable public read on the bucket, or put a CDN in front and fill in the public URL prefix.
+- Private links: the plugin inserts **presigned URLs** (AWS SigV4, valid for at most 7 days). Run the command `重新签发私有链接（当前笔记）` (refresh presigned links in the current note) to renew them.
 
 ## Installation
 
@@ -88,10 +100,20 @@ Open *Settings → Community plugins → Multimedia Auto Upload*.
 
 | Setting | Description |
 | --- | --- |
+| Upload provider | `PicList` (local service) or `S3` (built into the plugin). |
 | PicList endpoint | Defaults to `http://127.0.0.1:36677/upload`. Changes apply immediately. |
+| Access mode (S3) | `public` inserts permanent links; `presigned` inserts key-signed links for private buckets. |
+| Presign expiry (S3) | 1–7 days, the SigV4 maximum. |
+| Public URL prefix (S3) | For example `https://cdn.example.com` or `https://pub-xxxx.r2.dev`. |
+| Endpoint / Region / Bucket | Standard S3 settings. R2 uses `auto` as region. |
+| Access Key ID / Secret Access Key | Stored as plain text in the plugin's `data.json` — use a scoped, minimal-permission key. |
+| Object name prefix | Folder-like prefix for uploaded objects, default `obsidian`. |
+| Path-style access | On for MinIO / R2 / B2, off for AWS virtual-host style. |
 | Image mode | `auto` (coexist with Image Auto Upload), `always` (upload images here), `never` (audio/video only). |
-| Connection test | Sends a request to `<endpoint>/heartbeat` and reports whether PicList is running. |
+| Test | PicList: heartbeat request. S3: uploads a tiny test object to verify endpoint, region, key and permissions. |
 | Reset | Restores the default settings. |
+
+> **Private buckets:** a browser or Electron webview cannot send credentials when loading `<img src>`, so a private bucket can only be exposed through presigned URLs, which expire (7 days max). For permanently working links, either enable public read, put a CDN/gateway with a token in front of the bucket, or run the refresh command after the links expire.
 
 ## Privacy and network access
 
@@ -105,6 +127,7 @@ Open *Settings → Community plugins → Multimedia Auto Upload*.
 - `requestUrl` does not accept a `FormData` object (only `string` or `ArrayBuffer`), so the multipart body is assembled manually with `TextEncoder` and `Uint8Array`.
 - PicList's server parses uploads with `multer().any()`, so the form field name is irrelevant; `list` is used for maximum compatibility.
 - `require('electron').webUtils.getPathForFile()` is used because `File.path` was removed in Electron 32.
+- S3 requests are signed with AWS Signature V4 using `crypto.subtle` (SHA-256 + HMAC), so there is no dependency on Node's `crypto` module.
 
 ## Development and releasing
 

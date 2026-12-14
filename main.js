@@ -37,10 +37,25 @@ const { Plugin, PluginSettingTab, Setting, Notice, requestUrl } = require('obsid
  * ========================================================================== */
 
 const DEFAULT_SETTINGS = {
+  // 上传方式：'piclist'（本地 PicList 服务）或 's3'（内置 S3 兼容存储上传）
+  provider: 'piclist',
   // PicList 本地服务地址（默认端口 36677）
   uploadUrl: 'http://127.0.0.1:36677/upload',
   // 图片处理策略，见下方注释
   imageMode: 'auto',
+  // S3 兼容存储配置（provider === 's3' 时使用）
+  s3: {
+    endpoint: '', // 例：https://<accountid>.r2.cloudflarestorage.com 或 http://127.0.0.1:9000
+    region: 'auto', // Cloudflare R2 填 auto；AWS 填具体区域，如 us-east-1
+    bucket: '',
+    accessKeyId: '',
+    secretAccessKey: '',
+    accessMode: 'public', // 'public'（桶公开读）或 'presigned'（私有桶，用密钥生成预签名链接）
+    presignDays: 7, // 预签名有效期（天），SigV4 上限 7
+    publicBaseUrl: '', // 公开访问前缀，例：https://cdn.example.com（公开读时建议填写）
+    pathPrefix: 'obsidian', // 对象名前缀（相当于目录），留空则直接放在桶根目录
+    pathStyle: true, // MinIO / R2 用 true；AWS S3 可改 false（虚拟主机风格）
+  },
 };
 
 // multipart 里的字段名。PicList 用 multer().any()，字段名随意，
@@ -308,6 +323,224 @@ async function uploadByLocalPath(localPath, uploadUrl) {
 }
 
 /* =============================================================================
+ * 三·B、内置 S3 兼容存储上传（AWS S3 / Cloudflare R2 / MinIO / Backblaze B2）
+ *   上传：AWS Signature V4 + 单次 PUT Object
+ *   访问：
+ *     - 公开读  → 直接返回 publicBaseUrl/key（桶需开启公共读，或前面挂 CDN）
+ *     - 私有读  → 返回预签名 GET 链接（带 X-Amz-Signature），用密钥签名，最长 7 天
+ *   签名用 WebCrypto（crypto.subtle），桌面端和移动端都能用，不依赖 Node。
+ * ========================================================================== */
+
+// SigV4 预签名链接的有效期上限就是 7 天（604800 秒）
+const S3_MAX_PRESIGN_SECONDS = 604800;
+
+function toHex(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+async function sha256Hex(input) {
+  const data = typeof input === 'string' ? new TextEncoder().encode(input) : input;
+  return toHex(await crypto.subtle.digest('SHA-256', data));
+}
+
+async function hmacSha256(keyBytes, message) {
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const msg = typeof message === 'string' ? new TextEncoder().encode(message) : message;
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, msg));
+}
+
+/** RFC 3986 编码：encodeURIComponent 不处理 ! ' ( ) * ，AWS 要求这几个也编码 */
+function encodeRfc3986(value) {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+/** 对象名的路径编码：保留 / 作为分隔符 */
+function encodeS3Path(key) {
+  return String(key)
+    .split('/')
+    .map((seg) => encodeRfc3986(seg))
+    .join('/');
+}
+
+/** 生成 20261214T012345Z 这种格式 */
+function amzDateString(date) {
+  return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+}
+
+function normalizeEndpoint(endpoint) {
+  let value = (endpoint || '').trim().replace(/\/+$/, '');
+  if (!value) throw new Error('未填写 Endpoint');
+  if (!/^https?:\/\//i.test(value)) value = 'https://' + value;
+  return value;
+}
+
+/** 对象 key = 前缀 + 文件名 */
+function s3ObjectKey(cfg, fileName) {
+  const prefix = (cfg.pathPrefix || '').trim().replace(/^\/+|\/+$/g, '');
+  return prefix ? prefix + '/' + fileName : fileName;
+}
+
+/** 实际请求的 URL（path-style 或虚拟主机风格） */
+function s3ObjectUrl(cfg, key) {
+  const url = new URL(normalizeEndpoint(cfg.endpoint));
+  const bucket = (cfg.bucket || '').trim();
+  if (!bucket) throw new Error('未填写 Bucket');
+
+  const encodedKey = encodeS3Path(key);
+  if (cfg.pathStyle) {
+    url.pathname = url.pathname.replace(/\/+$/, '') + '/' + bucket + '/' + encodedKey;
+  } else {
+    url.hostname = bucket + '.' + url.hostname;
+    url.pathname = url.pathname.replace(/\/+$/, '') + '/' + encodedKey;
+  }
+  return url;
+}
+
+function extractS3Error(text) {
+  if (!text) return '';
+  const match = /<Message>([\s\S]*?)<\/Message>/i.exec(text) || /<Code>([\s\S]*?)<\/Code>/i.exec(text);
+  return match ? '：' + match[1].trim() : '';
+}
+
+async function s3SigningKey(cfg, dateStamp, region) {
+  const secret = (cfg.secretAccessKey || '').trim();
+  const kDate = await hmacSha256(new TextEncoder().encode('AWS4' + secret), dateStamp);
+  const kRegion = await hmacSha256(kDate, region);
+  const kService = await hmacSha256(kRegion, 's3');
+  return hmacSha256(kService, 'aws4_request');
+}
+
+/** 上传一个对象（body 为 ArrayBuffer） */
+async function s3Put(cfg, body, key, contentType) {
+  const url = s3ObjectUrl(cfg, key);
+  const accessKeyId = (cfg.accessKeyId || '').trim();
+  const secret = (cfg.secretAccessKey || '').trim();
+  const region = (cfg.region || 'auto').trim();
+  if (!accessKeyId || !secret) throw new Error('未填写 Access Key ID / Secret Access Key');
+
+  const payloadHash = await sha256Hex(body);
+  const amzDate = amzDateString(new Date());
+  const dateStamp = amzDate.slice(0, 8);
+  const scope = dateStamp + '/' + region + '/s3/aws4_request';
+
+  // 只签 host / x-amz-content-sha256 / x-amz-date 三个头：
+  // Content-Type 交给服务端记录，但不参与签名，避免 requestUrl 自动补头导致签名不匹配
+  const canonicalHeaders =
+    'host:' + url.host + '\n' +
+    'x-amz-content-sha256:' + payloadHash + '\n' +
+    'x-amz-date:' + amzDate + '\n';
+  const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
+  const canonicalRequest = ['PUT', url.pathname, '', canonicalHeaders, signedHeaders, payloadHash].join('\n');
+
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, await sha256Hex(canonicalRequest)].join('\n');
+  const signature = toHex(await hmacSha256(await s3SigningKey(cfg, dateStamp, region), stringToSign));
+
+  const res = await requestUrl({
+    url: url.toString(),
+    method: 'PUT',
+    headers: {
+      'Content-Type': contentType || 'application/octet-stream',
+      'x-amz-content-sha256': payloadHash,
+      'x-amz-date': amzDate,
+      Authorization:
+        'AWS4-HMAC-SHA256 Credential=' + accessKeyId + '/' + scope +
+        ', SignedHeaders=' + signedHeaders + ', Signature=' + signature,
+    },
+    body: body,
+    throw: false,
+  });
+
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error('S3 上传失败（HTTP ' + res.status + '）' + extractS3Error(res.text));
+  }
+}
+
+/** 生成预签名 GET 链接（私有桶用密钥访问） */
+async function s3PresignGet(cfg, key, expiresSeconds) {
+  const url = s3ObjectUrl(cfg, key);
+  const accessKeyId = (cfg.accessKeyId || '').trim();
+  const secret = (cfg.secretAccessKey || '').trim();
+  const region = (cfg.region || 'auto').trim();
+  if (!accessKeyId || !secret) throw new Error('未填写 Access Key ID / Secret Access Key');
+
+  const expires = Math.min(Math.max(60, Math.floor(expiresSeconds)), S3_MAX_PRESIGN_SECONDS);
+  const amzDate = amzDateString(new Date());
+  const dateStamp = amzDate.slice(0, 8);
+  const scope = dateStamp + '/' + region + '/s3/aws4_request';
+
+  const params = {
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': accessKeyId + '/' + scope,
+    'X-Amz-Date': amzDate,
+    'X-Amz-Expires': String(expires),
+    'X-Amz-SignedHeaders': 'host',
+  };
+  const canonicalQuery = Object.keys(params)
+    .sort()
+    .map((k) => encodeRfc3986(k) + '=' + encodeRfc3986(params[k]))
+    .join('&');
+
+  const canonicalRequest = ['GET', url.pathname, canonicalQuery, 'host:' + url.host + '\n', 'host', 'UNSIGNED-PAYLOAD'].join('\n');
+
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, await sha256Hex(canonicalRequest)].join('\n');
+  const signature = toHex(await hmacSha256(await s3SigningKey(cfg, dateStamp, region), stringToSign));
+
+  return url.origin + url.pathname + '?' + canonicalQuery + '&X-Amz-Signature=' + signature;
+}
+
+/** 预签名有效期（秒），默认 7 天 */
+function presignSeconds(cfg) {
+  const days = Number(cfg.presignDays) || 7;
+  return Math.min(Math.max(1, days), 7) * 86400;
+}
+
+/** 公开读模式的最终链接 */
+function buildPublicUrl(cfg, key) {
+  const base = (cfg.publicBaseUrl || '').trim().replace(/\/+$/, '');
+  if (base) return base + '/' + encodeS3Path(key);
+  // 没填公开前缀时退化为桶的直链（要求桶允许公共读）
+  return s3ObjectUrl(cfg, key).toString();
+}
+
+/** 从已有的链接里反推对象 key，用于重新签发预签名链接 */
+function extractKeyFromUrl(cfg, urlString) {
+  const url = new URL(urlString);
+  let path = url.pathname.replace(/^\/+/, '');
+
+  const base = (cfg.publicBaseUrl || '').trim().replace(/\/+$/, '');
+  if (base) {
+    const baseUrl = new URL(base);
+    if (baseUrl.host === url.host) {
+      const basePath = baseUrl.pathname.replace(/^\/+|\/+$/g, '');
+      if (basePath && path.indexOf(basePath + '/') === 0) {
+        path = path.slice(basePath.length + 1);
+      }
+    }
+  } else if (cfg.pathStyle) {
+    const bucket = (cfg.bucket || '').trim();
+    if (bucket && path.indexOf(bucket + '/') === 0) path = path.slice(bucket.length + 1);
+  }
+
+  return decodeURIComponent(path);
+}
+
+/** 上传一个 File 到 S3，返回可直接写进笔记的链接 */
+async function uploadToS3(cfg, file, fileName) {
+  const key = s3ObjectKey(cfg, fileName);
+  await s3Put(cfg, await file.arrayBuffer(), key, file.type);
+
+  if ((cfg.accessMode || 'public') === 'presigned') {
+    return s3PresignGet(cfg, key, presignSeconds(cfg));
+  }
+  return buildPublicUrl(cfg, key);
+}
+
+/* =============================================================================
  * 四、插件主体
  * ========================================================================== */
 
@@ -332,13 +565,24 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
     // 注册设置面板：这样「设置 → 第三方插件」左侧才会出现本插件的入口
     this.addSettingTab(new MultimediaSettingTab(this.app, this));
+
+    // 私有桶（预签名链接）会过期，提供一个命令一次性续期当前笔记里的链接
+    this.addCommand({
+      id: 'refresh-presigned-links',
+      name: '重新签发私有链接（当前笔记）',
+      editorCallback: (editor) => {
+        this.refreshPresignedLinks(editor);
+      },
+    });
   }
 
   /* ------------------------- 设置读写 ------------------------- */
 
   async loadSettings() {
-    // Object.assign 到新对象，避免缺字段时把默认值对象本身改掉
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, (await this.loadData()) || {});
+    const data = (await this.loadData()) || {};
+    // Object.assign 到新对象，避免缺字段时把默认值对象本身改掉；s3 要单独深合并
+    this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
+    this.settings.s3 = Object.assign({}, DEFAULT_SETTINGS.s3, data.s3 || {});
   }
 
   async saveSettings() {
@@ -490,19 +734,21 @@ class MultimediaAutoUploadPlugin extends Plugin {
         let url = null;
         let lastError = null;
 
-        // 主路径：multipart 传二进制
+        // 按当前 provider 上传（PicList 或内置 S3）
         try {
-          url = await uploadOneFile(task.file, task.name, this.settings.uploadUrl);
+          url = await this.uploadFile(task.file, task.name);
         } catch (err) {
           lastError = err;
-          // 备用路径：拖进来的文件有本地路径，让 PicList 自己去读
-          const localPath = getLocalPathOfFile(task.file);
-          if (localPath) {
-            try {
-              url = await uploadByLocalPath(localPath, this.settings.uploadUrl);
-              lastError = null;
-            } catch (err2) {
-              lastError = err2;
+          // 只有 PicList 模式才有「让 PicList 直接读本地路径」的兜底
+          if (this.settings.provider === 'piclist') {
+            const localPath = getLocalPathOfFile(task.file);
+            if (localPath) {
+              try {
+                url = await uploadByLocalPath(localPath, this.settings.uploadUrl);
+                lastError = null;
+              } catch (err2) {
+                lastError = err2;
+              }
             }
           }
         }
@@ -582,13 +828,73 @@ class MultimediaAutoUploadPlugin extends Plugin {
     }
   }
 
-  /* ------------------------- 设置面板用的辅助方法 ------------------------- */
+  /* ------------------------- 上传分发 ------------------------- */
+
+  /** 按当前 provider 上传，返回可直接写进笔记的链接 */
+  async uploadFile(file, fileName) {
+    if (this.settings.provider === 's3') {
+      return uploadToS3(this.settings.s3, file, fileName);
+    }
+    return uploadOneFile(file, fileName, this.settings.uploadUrl);
+  }
 
   /**
-   * 设置面板里的「测试连接」：向 PicList 发心跳请求。
+   * 私有桶续期：预签名链接最长 7 天，这个命令把当前笔记里
+   * 带 X-Amz-Signature 的链接重新签一遍（对象 key 从原链接反推）。
+   */
+  async refreshPresignedLinks(editor) {
+    if (this.settings.provider !== 's3') {
+      new Notice('当前上传方式不是 S3');
+      return;
+    }
+
+    const content = editor.getValue();
+    const found = content.match(/https?:\/\/[^\s)"'<>\]]+/g) || [];
+    const targets = Array.from(new Set(found)).filter((u) => u.indexOf('X-Amz-Signature=') !== -1);
+
+    if (!targets.length) {
+      new Notice('当前笔记里没有需要续期的私有链接');
+      return;
+    }
+
+    let updated = content;
+    let count = 0;
+
+    for (let i = 0; i < targets.length; i++) {
+      const oldUrl = targets[i];
+      try {
+        const key = extractKeyFromUrl(this.settings.s3, oldUrl);
+        const freshUrl = await s3PresignGet(this.settings.s3, key, presignSeconds(this.settings.s3));
+        if (freshUrl !== oldUrl) {
+          updated = updated.split(oldUrl).join(freshUrl);
+          count += 1;
+        }
+      } catch (err) {
+        console.error('[multimedia-auto-upload] 续期失败：', oldUrl, err);
+      }
+    }
+
+    if (count > 0) {
+      editor.setValue(updated);
+      new Notice('已重新签发 ' + count + ' 条链接');
+    } else {
+      new Notice('没有链接被更新');
+    }
+  }
+
+  /* ------------------------- 设置面板用的辅助方法 ------------------------- */
+
+  /** 设置面板里的「测试连接」，按当前 provider 分流 */
+  async testConnection() {
+    if (this.settings.provider === 's3') return this.testS3();
+    return this.testPicList();
+  }
+
+  /**
+   * PicList：发心跳请求确认服务在跑。
    * 上传地址是 .../upload，心跳地址是 .../heartbeat（PicList 两者都提供）。
    */
-  async testConnection() {
+  async testPicList() {
     const uploadUrl = (this.settings.uploadUrl || DEFAULT_SETTINGS.uploadUrl).replace(/\/+$/, '');
     const heartbeatUrl = uploadUrl.replace(/\/upload$/i, '') + '/heartbeat';
 
@@ -606,6 +912,23 @@ class MultimediaAutoUploadPlugin extends Plugin {
       return { ok: true };
     } catch (err) {
       return { ok: false, message: (err && err.message) || '无法连接 127.0.0.1' };
+    }
+  }
+
+  /**
+   * S3：真实上传一个几十字节的测试对象。
+   * 这样能一次验证 endpoint / region / 密钥 / 写权限，比 HEAD 桶更可靠
+   * （很多 R2 令牌只有对象写权限，没有 ListBucket）。
+   */
+  async testS3() {
+    try {
+      const cfg = this.settings.s3;
+      const key = s3ObjectKey(cfg, '_connectivity-test-' + Date.now() + '.txt');
+      const body = new TextEncoder().encode('multimedia-auto-upload connectivity test').buffer;
+      await s3Put(cfg, body, key, 'text/plain');
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, message: (err && err.message) || 'S3 上传失败' };
     }
   }
 }
@@ -627,22 +950,131 @@ class MultimediaSettingTab extends PluginSettingTab {
     containerEl.empty();
 
     // 说明：设置页不加大标题（Obsidian 评审规范：只有一个分组时不要加顶层标题）
-    // ---- 1. 接口地址 ----
+    const s = this.plugin.settings;
+    const isS3 = s.provider === 's3';
+
+    // ---- 1. 上传方式 ----
     new Setting(containerEl)
-      .setName('PicList 上传地址')
-      .setDesc('PicList 内置服务的上传接口，默认 http://127.0.0.1:36677/upload。改完立即生效，不需要重启。')
-      .addText((text) =>
-        text
-          .setPlaceholder(DEFAULT_SETTINGS.uploadUrl)
-          .setValue(this.plugin.settings.uploadUrl)
+      .setName('上传方式')
+      .setDesc('PicList：调用本机 PicList 服务（支持它的全部图床）。S3 兼容存储：插件内置上传，直接写入你的 S3 / R2 / MinIO 桶。')
+      .addDropdown((dd) =>
+        dd
+          .addOption('piclist', 'PicList 本地服务')
+          .addOption('s3', 'S3 兼容存储（内置上传）')
+          .setValue(s.provider)
           .onChange(async (value) => {
-            const v = (value || '').trim();
-            this.plugin.settings.uploadUrl = v || DEFAULT_SETTINGS.uploadUrl;
+            s.provider = value;
             await this.plugin.saveSettings();
+            this.display();
           })
       );
 
-    // ---- 2. 图片处理策略 ----
+    // ---- 2. 上传目标配置 ----
+    if (isS3) {
+      const cfg = s.s3;
+
+      // 访问方式：公开读 / 私有（预签名）
+      new Setting(containerEl)
+        .setName('访问方式')
+        .setDesc('公开读：桶允许公共读（或前面挂了 CDN），链接永久有效。私有：桶保持私有，插入的是带密钥签名的预签名链接，最长 7 天。')
+        .addDropdown((dd) =>
+          dd
+            .addOption('public', '公开读（永久链接）')
+            .addOption('presigned', '私有（预签名链接）')
+            .setValue(cfg.accessMode || 'public')
+            .onChange(async (value) => {
+              cfg.accessMode = value;
+              await this.plugin.saveSettings();
+              this.display();
+            })
+        );
+
+      if (cfg.accessMode === 'presigned') {
+        new Setting(containerEl)
+          .setName('链接有效期（天）')
+          .setDesc('SigV4 预签名上限为 7 天。过期后运行命令「重新签发私有链接（当前笔记）」即可续期。')
+          .addText((text) =>
+            text
+              .setPlaceholder('7')
+              .setValue(String(cfg.presignDays || 7))
+              .onChange(async (value) => {
+                const days = parseInt(value, 10);
+                cfg.presignDays = Math.min(7, Math.max(1, isNaN(days) ? 7 : days));
+                await this.plugin.saveSettings();
+              })
+          );
+      } else {
+        new Setting(containerEl)
+          .setName('公开访问前缀')
+          .setDesc('例如 https://cdn.example.com 或 R2 的 https://pub-xxxx.r2.dev。留空则直接用桶地址（要求桶允许公共读）。')
+          .addText((text) =>
+            text
+              .setPlaceholder('https://cdn.example.com')
+              .setValue(cfg.publicBaseUrl || '')
+              .onChange(async (value) => {
+                cfg.publicBaseUrl = (value || '').trim();
+                await this.plugin.saveSettings();
+              })
+          );
+      }
+
+      // 通用文本字段
+      const addText = (key, name, desc, placeholder, password) => {
+        new Setting(containerEl)
+          .setName(name)
+          .setDesc(desc)
+          .addText((text) => {
+            if (password) text.inputEl.type = 'password';
+            text
+              .setPlaceholder(placeholder || '')
+              .setValue(cfg[key] || '')
+              .onChange(async (value) => {
+                cfg[key] = (value || '').trim();
+                await this.plugin.saveSettings();
+              });
+          });
+      };
+
+      addText('endpoint', 'Endpoint', 'S3 服务地址。R2：https://<accountid>.r2.cloudflarestorage.com；MinIO：http://127.0.0.1:9000', 'https://...');
+      addText('region', 'Region', 'R2 填 auto；AWS 填具体区域（如 us-east-1）；MinIO 一般填 us-east-1', 'auto');
+      addText('bucket', 'Bucket', '存储桶名称', 'my-bucket');
+      addText('accessKeyId', 'Access Key ID', '建议使用只有该桶读写权限的密钥', '');
+      addText('secretAccessKey', 'Secret Access Key', '会明文保存在插件目录的 data.json，请务必使用权限最小的密钥', '', true);
+      addText('pathPrefix', '对象名前缀', '相当于目录，可留空。默认 obsidian，上传后对象名形如 obsidian/文件名.mp4', 'obsidian');
+
+      new Setting(containerEl)
+        .setName('Path-style 访问')
+        .setDesc('MinIO / R2 / B2 一般保持开启；AWS S3 可以关闭，改用虚拟主机风格（bucket.s3.region.amazonaws.com）。')
+        .addToggle((tg) =>
+          tg.setValue(!!cfg.pathStyle).onChange(async (value) => {
+            cfg.pathStyle = value;
+            await this.plugin.saveSettings();
+          })
+        );
+
+      containerEl.createEl('p', {
+        text:
+          '提示：私有桶的预签名链接只能续期、不能永久化 —— 想长期有效请把桶接到 CDN 或带令牌的网关，' +
+          '然后把地址填进「公开访问前缀」。',
+        cls: 'setting-item-description',
+      });
+    } else {
+      new Setting(containerEl)
+        .setName('PicList 上传地址')
+        .setDesc('PicList 内置服务的上传接口，默认 http://127.0.0.1:36677/upload。改完立即生效，不需要重启。')
+        .addText((text) =>
+          text
+            .setPlaceholder(DEFAULT_SETTINGS.uploadUrl)
+            .setValue(s.uploadUrl)
+            .onChange(async (value) => {
+              const v = (value || '').trim();
+              s.uploadUrl = v || DEFAULT_SETTINGS.uploadUrl;
+              await this.plugin.saveSettings();
+            })
+        );
+    }
+
+    // ---- 3. 图片处理策略 ----
     new Setting(containerEl)
       .setName('图片处理策略')
       .setDesc(
@@ -655,55 +1087,55 @@ class MultimediaSettingTab extends PluginSettingTab {
           .addOption('auto', 'auto（与官方插件共存，推荐）')
           .addOption('always', 'always（图片也归本插件）')
           .addOption('never', 'never（只做音视频）')
-          .setValue(this.plugin.settings.imageMode)
+          .setValue(s.imageMode)
           .onChange(async (value) => {
-            this.plugin.settings.imageMode = value;
+            s.imageMode = value;
             await this.plugin.saveSettings();
             this.display(); // 刷新下面「当前生效状态」那一行
           })
       );
 
-    // ---- 3. 当前生效状态（只读）----
+    // ---- 4. 当前生效状态（只读）----
     const officialEnabled = this.plugin.isOfficialPluginEnabled();
     const handlesImages = this.plugin.shouldHandleImages();
     const status = [
       officialEnabled ? '官方 Image Auto Upload：已启用' : '官方 Image Auto Upload：未启用',
       handlesImages ? '图片：由本插件上传' : '图片：不由本插件上传',
-      '音频 / 视频：始终由本插件上传',
+      isS3 ? '音频 / 视频：上传到 S3（' + (s.s3.bucket || '未配置桶') + '）' : '音频 / 视频：上传到 PicList',
     ];
 
     new Setting(containerEl).setName('当前生效状态').setDesc(status.join(' · '));
 
-    // ---- 4. 测试连接 ----
+    // ---- 5. 测试连接 ----
     new Setting(containerEl)
       .setName('测试连接')
-      .setDesc('向 PicList 发一次心跳请求，确认服务是否在运行。')
+      .setDesc(isS3 ? '真实上传一个几十字节的测试对象，验证 Endpoint、Region、密钥和写权限。' : '向 PicList 发一次心跳请求，确认服务是否在运行。')
       .addButton((btn) =>
         btn
-          .setButtonText('测试连接')
+          .setButtonText('测试')
           .setCta()
           .onClick(async () => {
             btn.setDisabled(true).setButtonText('测试中…');
             const result = await this.plugin.testConnection();
-            btn.setDisabled(false).setButtonText('测试连接');
-            new Notice(result.ok ? '✅ PicList 连接正常' : '❌ 连接失败：' + result.message);
+            btn.setDisabled(false).setButtonText('测试');
+            new Notice(result.ok ? '✅ 连接正常' : '❌ 失败：' + result.message);
           })
       );
 
-    // ---- 5. 恢复默认 ----
+    // ---- 6. 恢复默认 ----
     new Setting(containerEl).setName('恢复默认').addButton((btn) =>
       btn
         .setButtonText('重置')
         .setWarning()
         .onClick(async () => {
-          this.plugin.settings = Object.assign({}, DEFAULT_SETTINGS);
+          this.plugin.settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
           await this.plugin.saveSettings();
           this.display();
           new Notice('已恢复默认设置');
         })
     );
 
-    // ---- 6. 说明文字 ----
+    // ---- 7. 说明文字 ----
     containerEl.createEl('p', {
       text:
         '支持的格式 —— 图片：png / jpg / jpeg / gif / webp / bmp / svg / avif；' +
@@ -714,8 +1146,8 @@ class MultimediaSettingTab extends PluginSettingTab {
 
     containerEl.createEl('p', {
       text:
-        '上传失败时（PicList 未启动等），插件会弹出提示，并按 Obsidian 的「新附件默认位置」把文件保存到本地，' +
-        '插入 ![[路径]]，行为和原生一致。',
+        '上传失败时（PicList 未启动、S3 鉴权失败等），插件会弹出提示，并按 Obsidian 的「新附件默认位置」' +
+        '把文件保存到本地，插入 ![[路径]]，行为和原生一致。',
       cls: 'setting-item-description',
     });
   }

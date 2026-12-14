@@ -33,6 +33,7 @@
 - **占位符机制**：上传期间先插入 `![上传中...xxxx]()`，上传完成后按占位符精确替换。上传过程中移动光标、继续打字、切换文件都不会插错位置，多文件顺序也不会乱。
 - **大文件友好**：使用 Obsidian 的 `requestUrl`（Electron `net` 模块，无 CORS 限制），手工拼 `multipart/form-data` 以 `ArrayBuffer` 发送二进制，不经过原生 `fetch`。
 - **双通道上传**：优先 multipart 发送文件字节；失败时若文件有本地路径（拖拽进编辑器的情况），再让 PicList 直接读路径（`{ "list": ["C:\\...\\a.mp4"] }`）。
+- **内置 S3 上传**：不装 PicList 也能用，支持 AWS S3 / Cloudflare R2 / MinIO / B2，插件自己用 AWS Signature V4 签名；公开桶出永久链接，私有桶出预签名链接。
 - **失败兜底**：PicList 未启动或上传失败时，右上角 `Notice` 提示，并按 Obsidian 的「新附件默认位置」设置把文件保存到本地，插入 `![[路径]]`，行为与原生一致。
 - **Ctrl / Cmd + 拖拽**：不上传，保持 Obsidian 原本的本地保存行为。
 - **混合类型保护**：只有全部文件都是图片/音视频时才接管，图片 + PDF 这种混合拖拽会原样交给 Obsidian。
@@ -51,9 +52,20 @@
 
 ## 依赖
 
+上传方式在设置里二选一。
+
+**PicList（默认）**
+
 1. 安装并运行 [PicList](https://piclist.cn/)。
 2. 在 PicList 中配置好图床。
 3. 确认 PicList 的内置服务已开启，地址为 `http://127.0.0.1:36677/upload`。
+
+**S3 兼容存储（插件内置，不需要外部软件）**
+
+- 支持 AWS S3、Cloudflare R2、MinIO、Backblaze B2。
+- 需要一个对该桶有对象写权限的密钥。
+- 公开读：在桶上开启公共读，或前面挂 CDN 后填「公开访问前缀」。
+- 私有：插件插入的是 **预签名链接**（AWS SigV4，最长 7 天）。过期后运行命令「重新签发私有链接（当前笔记）」续期。
 
 ## 安装
 
@@ -84,16 +96,26 @@ git clone https://github.com/GTX300011/Multimedia_Upload.git multimedia-auto-upl
 
 | 选项 | 说明 |
 | --- | --- |
+| 上传方式 | `PicList 本地服务` 或 `S3 兼容存储（内置上传）` |
 | PicList 上传地址 | 默认 `http://127.0.0.1:36677/upload`，改完立即生效 |
+| 访问方式（S3） | `公开读` 插入永久链接；`私有` 插入带密钥签名的预签名链接 |
+| 链接有效期（S3） | 1~7 天，SigV4 上限是 7 天 |
+| 公开访问前缀（S3） | 例如 `https://cdn.example.com` 或 `https://pub-xxxx.r2.dev` |
+| Endpoint / Region / Bucket | 标准 S3 配置，R2 的 Region 填 `auto` |
+| Access Key ID / Secret Access Key | 明文保存在 `data.json`，请使用权限最小的密钥 |
+| 对象名前缀 | 相当于目录，默认 `obsidian` |
+| Path-style 访问 | MinIO / R2 / B2 开启；AWS S3 可关闭 |
 | 图片处理策略 | `auto` 与官方插件共存 / `always` 图片也归本插件 / `never` 只做音视频 |
-| 测试连接 | 向 PicList 发心跳请求，确认服务在跑 |
+| 测试 | PicList 发心跳；S3 会真实上传一个几十字节的测试对象，验证端点/区域/密钥/权限 |
 | 恢复默认 | 一键重置 |
+
+> **关于私有桶**：浏览器和 Electron 的 webview 加载 `<img src>` 时不会带认证头，所以私有桶只能通过预签名链接访问，而预签名链接**最长 7 天**。想要长期有效，要么开启公共读，要么在桶前面挂一个带令牌的 CDN / 网关，把地址填进「公开访问前缀」。
 
 配置保存在 `.obsidian/plugins/<插件目录>/data.json`，更新插件不会被覆盖。只有需要加新格式（`IMAGE_EXTS` / `AUDIO_EXTS` / `VIDEO_EXTS`）时才需要改 `main.js`。
 
 ## 已知限制
 
-- 无法在移动端使用（需要访问本地 HTTP 服务）。
+- 无法在移动端使用（manifest 里 `isDesktopOnly: true`，需要读取拖拽文件的本地路径）。
 - 上传是串行的，一次拖入很多大视频会按顺序逐个上传。
 - 剪贴板里的图片没有本地路径，只能走 multipart；若 PicList 所在机器与 Obsidian 不在同一台机器上，则无法使用。
 
