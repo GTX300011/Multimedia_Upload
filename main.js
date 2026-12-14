@@ -771,9 +771,14 @@ class MultimediaAutoUploadPlugin extends Plugin {
     // 笔记里存的签名可能已经过期，但每次显示时都会现签一个 24 小时的新地址，
     // 所以只要在 Obsidian 里打开，图片/视频就一直能看。
     this._signCache = new Map();
+
+    // 方式一：markdown 后处理（打开笔记时首次渲染走这条）
     this.registerMarkdownPostProcessor((el) => {
       this.upgradeRenderedMedia(el);
     });
+
+    // 方式二：监听 DOM 的 src 变化（原地修改链接、长期开着同一篇笔记时走这条）
+    this.startMediaWatcher();
 
     // ---- B：只对「当前打开着的笔记」做定期检查 ----
     // 检查的是链接里的 Expires 时间戳（本地判断，不发请求、不产生流量）。
@@ -1332,6 +1337,62 @@ class MultimediaAutoUploadPlugin extends Plugin {
         console.error('[multimedia-auto-upload] 渲染时签名失败：', err);
       }
     }
+  }
+
+  /** C 的兜底：监听 DOM 里新增的媒体元素和 src 变化（实时预览 / 原地编辑） */
+  startMediaWatcher() {
+    if (typeof MutationObserver === 'undefined') return;
+
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          this.maybeUpgradeNode(record.target);
+          continue;
+        }
+        const added = record.addedNodes;
+        if (!added) continue;
+        for (const node of Array.from(added)) {
+          if (!node || node.nodeType !== 1) continue;
+          const tag = node.tagName;
+          if (tag === 'IMG' || tag === 'VIDEO' || tag === 'AUDIO') this.maybeUpgradeNode(node);
+          if (node.querySelectorAll) {
+            node.querySelectorAll('img, video, audio').forEach((child) => this.maybeUpgradeNode(child));
+          }
+        }
+      }
+    });
+
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['src'],
+    });
+
+    this._mediaObserver = observer;
+    this.register(() => observer.disconnect());
+  }
+
+  /** 单个节点：是我们的域名、且签名已过期或快过期，就换成新签名 */
+  maybeUpgradeNode(node) {
+    if (!node || typeof node.getAttribute !== 'function') return;
+    if (this.settings.provider !== 'oss') return;
+    if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') return;
+    if (this.settings.oss.renderSign === false) return;
+
+    const src = node.getAttribute('src');
+    const key = this.ourKeyFromUrl(src);
+    if (!key) return;
+
+    const exp = parseExpires(src);
+    // 还早就别动 —— 同时避免"我们改了 src 又触发自己"的循环
+    if (exp && exp * 1000 - Date.now() > 3600 * 1000) return;
+
+    this.signedUrlFor(key)
+      .then((fresh) => {
+        if (fresh && node.getAttribute('src') !== fresh) node.setAttribute('src', fresh);
+      })
+      .catch((err) => console.error('[multimedia-auto-upload] 自动换签失败：', err));
   }
 
   /** B：把编辑器里「已过期或 1 小时内过期」的链接重签并写回，返回修改条数 */
