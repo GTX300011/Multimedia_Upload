@@ -2450,6 +2450,8 @@ class RotateImageModal extends Modal {
     this.sel = null; // 裁剪框（当前画布像素坐标 {x,y,w,h}）
     this.dragging = false;
     this.dragStart = null;
+    this.startSel = null; // 拖拽开始时的裁剪框（调整大小 / 移动用）
+    this.mode = null; // 'new' | 'move' | 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
     this._raf = 0;
     this.freeAngle = 0; // 自由角度（±5° 纠偏）
     this._viewW = 0;
@@ -2610,7 +2612,7 @@ class RotateImageModal extends Modal {
         '原图 ' + this.bitmap.width + ' × ' + this.bitmap.height +
         '　→　保存为 ' + size.w + ' × ' + size.h;
     }
-    this.hintEl.setText(out + '；在图片上拖动可以框选裁剪');
+    this.hintEl.setText(out + '；框外拖动重新框选，框内拖动移动，拖边缘/角调整大小');
   }
 
   rotateBy(deg) {
@@ -2644,28 +2646,122 @@ class RotateImageModal extends Modal {
     };
   }
 
+  /** 屏幕 10px 对应的画布像素容差（画布被 CSS 缩放过） */
+  hitTolerance() {
+    const rect = this.canvasEl.getBoundingClientRect();
+    const scale = rect.width ? this.canvasEl.width / rect.width : 1;
+    return 10 * scale;
+  }
+
+  /** 判断鼠标落在裁剪框的哪个部位：8 个边角手柄 / 框内 / 框外 */
+  hitTest(p) {
+    const s = this.sel;
+    if (!s) return 'new';
+
+    const t = this.hitTolerance();
+    const inX = p.x >= s.x - t && p.x <= s.x + s.w + t;
+    const inY = p.y >= s.y - t && p.y <= s.y + s.h + t;
+    if (!inX || !inY) return 'new';
+
+    const nearL = Math.abs(p.x - s.x) <= t;
+    const nearR = Math.abs(p.x - (s.x + s.w)) <= t;
+    const nearT = Math.abs(p.y - s.y) <= t;
+    const nearB = Math.abs(p.y - (s.y + s.h)) <= t;
+
+    if (nearL && nearT) return 'nw';
+    if (nearR && nearT) return 'ne';
+    if (nearL && nearB) return 'sw';
+    if (nearR && nearB) return 'se';
+    if (nearL) return 'w';
+    if (nearR) return 'e';
+    if (nearT) return 'n';
+    if (nearB) return 's';
+    if (p.x > s.x && p.x < s.x + s.w && p.y > s.y && p.y < s.y + s.h) return 'move';
+    return 'new';
+  }
+
+  cursorFor(mode) {
+    switch (mode) {
+      case 'nw':
+      case 'se':
+        return 'nwse-resize';
+      case 'ne':
+      case 'sw':
+        return 'nesw-resize';
+      case 'n':
+      case 's':
+        return 'ns-resize';
+      case 'e':
+      case 'w':
+        return 'ew-resize';
+      case 'move':
+        return 'move';
+      default:
+        return 'crosshair';
+    }
+  }
+
   onPointerDown(evt) {
     if (!this.bitmap) return;
     evt.preventDefault();
     try {
       this.canvasEl.setPointerCapture(evt.pointerId);
     } catch (e) {}
+
+    const p = this.clampPoint(this.toCanvasPoint(evt));
+    this.mode = this.hitTest(p);
     this.dragging = true;
-    this.dragStart = this.clampPoint(this.toCanvasPoint(evt));
-    this.sel = null;
+    this.dragStart = p;
+    this.startSel = this.sel ? Object.assign({}, this.sel) : null;
+
+    // 框外按下 = 重新框选
+    if (this.mode === 'new') this.sel = null;
   }
 
   onPointerMove(evt) {
-    if (!this.dragging || !this.dragStart) return;
-    evt.preventDefault();
-
+    if (!this.bitmap) return;
     const p = this.clampPoint(this.toCanvasPoint(evt));
-    this.sel = {
-      x: Math.min(this.dragStart.x, p.x),
-      y: Math.min(this.dragStart.y, p.y),
-      w: Math.abs(p.x - this.dragStart.x),
-      h: Math.abs(p.y - this.dragStart.y),
-    };
+
+    // 没在拖拽时：根据位置更新鼠标指针样式
+    if (!this.mode) {
+      this.canvasEl.style.cursor = this.cursorFor(this.hitTest(p));
+      return;
+    }
+
+    evt.preventDefault();
+    const start = this.dragStart;
+    const s = this.startSel;
+    const minSize = Math.max(8, Math.round(this.hitTolerance() * 0.8));
+
+    if (this.mode === 'new') {
+      this.sel = {
+        x: Math.min(start.x, p.x),
+        y: Math.min(start.y, p.y),
+        w: Math.abs(p.x - start.x),
+        h: Math.abs(p.y - start.y),
+      };
+    } else if (this.mode === 'move' && s) {
+      const x = Math.min(Math.max(s.x + (p.x - start.x), 0), this.canvasEl.width - s.w);
+      const y = Math.min(Math.max(s.y + (p.y - start.y), 0), this.canvasEl.height - s.h);
+      this.sel = { x: x, y: y, w: s.w, h: s.h };
+    } else if (s) {
+      let left = s.x;
+      let top = s.y;
+      let right = s.x + s.w;
+      let bottom = s.y + s.h;
+
+      if (this.mode.indexOf('w') !== -1) left = Math.min(p.x, right - minSize);
+      if (this.mode.indexOf('e') !== -1) right = Math.max(p.x, left + minSize);
+      if (this.mode.indexOf('n') !== -1) top = Math.min(p.y, bottom - minSize);
+      if (this.mode.indexOf('s') !== -1) bottom = Math.max(p.y, top + minSize);
+
+      left = Math.max(0, left);
+      top = Math.max(0, top);
+      right = Math.min(this.canvasEl.width, right);
+      bottom = Math.min(this.canvasEl.height, bottom);
+
+      this.sel = { x: left, y: top, w: right - left, h: bottom - top };
+    }
 
     if (this._raf) return;
     this._raf = requestAnimationFrame(() => {
@@ -2677,6 +2773,9 @@ class RotateImageModal extends Modal {
   onPointerUp(evt) {
     if (!this.dragging) return;
     this.dragging = false;
+    this.mode = null;
+    this.dragStart = null;
+    this.startSel = null;
     try {
       this.canvasEl.releasePointerCapture(evt.pointerId);
     } catch (e) {}
@@ -2710,6 +2809,28 @@ class RotateImageModal extends Modal {
       ctx.strokeStyle = '#ffffff';
       ctx.lineWidth = Math.max(2, Math.round(size.w / 400));
       ctx.strokeRect(s.x, s.y, s.w, s.h);
+
+      // 8 个手柄：4 个角 + 4 条边中点
+      const hs = Math.max(7, Math.round(size.w / 140));
+      const handles = [
+        [s.x, s.y],
+        [s.x + s.w / 2, s.y],
+        [s.x + s.w, s.y],
+        [s.x, s.y + s.h / 2],
+        [s.x + s.w, s.y + s.h / 2],
+        [s.x, s.y + s.h],
+        [s.x + s.w / 2, s.y + s.h],
+        [s.x + s.w, s.y + s.h],
+      ];
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#333333';
+      ctx.lineWidth = Math.max(1, Math.round(hs / 7));
+      for (const h of handles) {
+        const hx = h[0] - hs / 2;
+        const hy = h[1] - hs / 2;
+        ctx.fillRect(hx, hy, hs, hs);
+        ctx.strokeRect(hx, hy, hs, hs);
+      }
     }
   }
 
