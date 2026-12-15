@@ -1479,7 +1479,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
     if (media.tagName === 'IMG') {
       menu.addItem((item) =>
         item
-          .setTitle('编辑图片（旋转）')
+          .setTitle('编辑图片（旋转 / 裁剪）')
           .setIcon('rotate-cw')
           .onClick(() => this.openRotateModal(key, src))
       );
@@ -2061,7 +2061,7 @@ class ConfirmModal extends Modal {
 }
 
 /* =============================================================================
- * 七、图片编辑弹窗（旋转；裁剪留给后续版本）
+ * 七、图片编辑弹窗（旋转 + 矩形裁剪；支持鼠标和触屏）
  * ========================================================================== */
 
 class RotateImageModal extends Modal {
@@ -2071,6 +2071,10 @@ class RotateImageModal extends Modal {
     this.rotation = 0;
     this.bitmap = null;
     this.saving = false;
+    this.sel = null; // 裁剪框（当前画布像素坐标 {x,y,w,h}）
+    this.dragging = false;
+    this.dragStart = null;
+    this._raf = 0;
   }
 
   async onOpen() {
@@ -2079,7 +2083,7 @@ class RotateImageModal extends Modal {
     this.modalEl.style.width = '720px';
     this.modalEl.style.maxWidth = '92vw';
 
-    contentEl.createEl('h3', { text: '编辑图片（旋转）' });
+    contentEl.createEl('h3', { text: '编辑图片（旋转 / 裁剪）' });
 
     // 固定高度的预览舞台：图片按比例缩放居中，旋转时舞台尺寸不变，按钮行也就不会跳
     this.stageEl = contentEl.createEl('div');
@@ -2098,13 +2102,22 @@ class RotateImageModal extends Modal {
     this.canvasEl.style.width = 'auto';
     this.canvasEl.style.height = 'auto';
     this.canvasEl.style.display = 'block';
+    this.canvasEl.style.touchAction = 'none'; // 触屏拖拽裁剪时不滚动页面
+    this.canvasEl.style.cursor = 'crosshair';
+
+    // 鼠标 + 触屏统一用 pointer 事件
+    this.canvasEl.addEventListener('pointerdown', (e) => this.onPointerDown(e));
+    this.canvasEl.addEventListener('pointermove', (e) => this.onPointerMove(e));
+    this.canvasEl.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    this.canvasEl.addEventListener('pointercancel', (e) => this.onPointerUp(e));
 
     this.hintEl = contentEl.createEl('p', { text: '加载中…', cls: 'setting-item-description' });
 
     new Setting(contentEl)
       .addButton((b) => b.setButtonText('↺ 左转 90°').onClick(() => this.rotateBy(-90)))
       .addButton((b) => b.setButtonText('↻ 右转 90°').onClick(() => this.rotateBy(90)))
-      .addButton((b) => b.setButtonText('⟲ 180°').onClick(() => this.rotateBy(180)));
+      .addButton((b) => b.setButtonText('⟲ 180°').onClick(() => this.rotateBy(180)))
+      .addButton((b) => b.setButtonText('重置裁剪').onClick(() => this.resetCrop()));
 
     new Setting(contentEl)
       .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
@@ -2126,20 +2139,101 @@ class RotateImageModal extends Modal {
     }
   }
 
+  /** 旋转后的画布尺寸 */
+  rotatedSize() {
+    const swap = this.rotation === 90 || this.rotation === 270;
+    return {
+      w: swap ? this.bitmap.height : this.bitmap.width,
+      h: swap ? this.bitmap.width : this.bitmap.height,
+    };
+  }
+
   /** 提示文字：原图尺寸 → 保存后的尺寸 */
   updateHint() {
     if (!this.bitmap) return;
-    const swap = this.rotation === 90 || this.rotation === 270;
-    const w = swap ? this.bitmap.height : this.bitmap.width;
-    const h = swap ? this.bitmap.width : this.bitmap.height;
-    this.hintEl.setText(
-      '原图 ' + this.bitmap.width + ' × ' + this.bitmap.height +
-        '　→　保存为 ' + w + ' × ' + h + '；保存会覆盖云端文件'
-    );
+    const size = this.rotatedSize();
+    let out = '';
+    if (this.sel) {
+      out =
+        '原图 ' + this.bitmap.width + ' × ' + this.bitmap.height +
+        '　→　保存为 ' + Math.round(this.sel.w) + ' × ' + Math.round(this.sel.h) + '（已裁剪）';
+    } else {
+      out =
+        '原图 ' + this.bitmap.width + ' × ' + this.bitmap.height +
+        '　→　保存为 ' + size.w + ' × ' + size.h;
+    }
+    this.hintEl.setText(out + '；在图片上拖动可以框选裁剪');
   }
 
   rotateBy(deg) {
     this.rotation = (this.rotation + deg + 360) % 360;
+    this.sel = null;
+    this.updateHint();
+    this.render();
+  }
+
+  resetCrop() {
+    this.sel = null;
+    this.updateHint();
+    this.render();
+  }
+
+  /** 鼠标/触摸坐标 → 画布像素坐标（画布被 CSS 缩放过） */
+  toCanvasPoint(evt) {
+    const rect = this.canvasEl.getBoundingClientRect();
+    const scaleX = this.canvasEl.width / rect.width;
+    const scaleY = this.canvasEl.height / rect.height;
+    return {
+      x: (evt.clientX - rect.left) * scaleX,
+      y: (evt.clientY - rect.top) * scaleY,
+    };
+  }
+
+  clampPoint(p) {
+    return {
+      x: Math.min(Math.max(p.x, 0), this.canvasEl.width),
+      y: Math.min(Math.max(p.y, 0), this.canvasEl.height),
+    };
+  }
+
+  onPointerDown(evt) {
+    if (!this.bitmap) return;
+    evt.preventDefault();
+    try {
+      this.canvasEl.setPointerCapture(evt.pointerId);
+    } catch (e) {}
+    this.dragging = true;
+    this.dragStart = this.clampPoint(this.toCanvasPoint(evt));
+    this.sel = null;
+  }
+
+  onPointerMove(evt) {
+    if (!this.dragging || !this.dragStart) return;
+    evt.preventDefault();
+
+    const p = this.clampPoint(this.toCanvasPoint(evt));
+    this.sel = {
+      x: Math.min(this.dragStart.x, p.x),
+      y: Math.min(this.dragStart.y, p.y),
+      w: Math.abs(p.x - this.dragStart.x),
+      h: Math.abs(p.y - this.dragStart.y),
+    };
+
+    if (this._raf) return;
+    this._raf = requestAnimationFrame(() => {
+      this._raf = 0;
+      this.render();
+    });
+  }
+
+  onPointerUp(evt) {
+    if (!this.dragging) return;
+    this.dragging = false;
+    try {
+      this.canvasEl.releasePointerCapture(evt.pointerId);
+    } catch (e) {}
+
+    if (this.sel && (this.sel.w < 6 || this.sel.h < 6)) this.sel = null;
     this.updateHint();
     this.render();
   }
@@ -2149,23 +2243,37 @@ class RotateImageModal extends Modal {
     const rot = this.rotation;
     const w = this.bitmap.width;
     const h = this.bitmap.height;
-    const swap = rot === 90 || rot === 270;
+    const size = this.rotatedSize();
 
-    this.canvasEl.width = swap ? h : w;
-    this.canvasEl.height = swap ? w : h;
+    this.canvasEl.width = size.w;
+    this.canvasEl.height = size.h;
 
     const ctx = this.canvasEl.getContext('2d');
-    ctx.clearRect(0, 0, this.canvasEl.width, this.canvasEl.height);
+    ctx.clearRect(0, 0, size.w, size.h);
     ctx.save();
-    ctx.translate(this.canvasEl.width / 2, this.canvasEl.height / 2);
+    ctx.translate(size.w / 2, size.h / 2);
     ctx.rotate((rot * Math.PI) / 180);
     ctx.drawImage(this.bitmap, -w / 2, -h / 2);
     ctx.restore();
+
+    // 裁剪框：框外压暗，框边描白
+    if (this.sel) {
+      const s = this.sel;
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+      ctx.fillRect(0, 0, size.w, s.y);
+      ctx.fillRect(0, s.y + s.h, size.w, size.h - s.y - s.h);
+      ctx.fillRect(0, s.y, s.x, s.h);
+      ctx.fillRect(s.x + s.w, s.y, size.w - s.x - s.w, s.h);
+
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(2, Math.round(size.w / 400));
+      ctx.strokeRect(s.x, s.y, s.w, s.h);
+    }
   }
 
   async save() {
     if (this.saving || !this.bitmap) return;
-    if (this.rotation === 0) {
+    if (this.rotation === 0 && !this.sel) {
       this.close();
       return;
     }
@@ -2177,23 +2285,48 @@ class RotateImageModal extends Modal {
       const rot = this.rotation;
       const w = this.bitmap.width;
       const h = this.bitmap.height;
-      const swap = rot === 90 || rot === 270;
+      const size = this.rotatedSize();
 
-      const out = document.createElement('canvas');
-      out.width = swap ? h : w;
-      out.height = swap ? w : h;
+      // 第一步：把旋转后的完整画面画到临时画布
+      const full = document.createElement('canvas');
+      full.width = size.w;
+      full.height = size.h;
+      const fctx = full.getContext('2d');
+      fctx.save();
+      fctx.translate(size.w / 2, size.h / 2);
+      fctx.rotate((rot * Math.PI) / 180);
+      fctx.drawImage(this.bitmap, -w / 2, -h / 2);
+      fctx.restore();
 
-      const ctx = out.getContext('2d');
-      ctx.save();
-      ctx.translate(out.width / 2, out.height / 2);
-      ctx.rotate((rot * Math.PI) / 180);
-      ctx.drawImage(this.bitmap, -w / 2, -h / 2);
-      ctx.restore();
+      // 第二步：有裁剪框就从旋转后的画面里裁出来
+      let out = full;
+      if (this.sel) {
+        const sx = Math.round(this.sel.x);
+        const sy = Math.round(this.sel.y);
+        const sw = Math.max(1, Math.round(this.sel.w));
+        const sh = Math.max(1, Math.round(this.sel.h));
+        out = document.createElement('canvas');
+        out.width = sw;
+        out.height = sh;
+        out.getContext('2d').drawImage(full, sx, sy, sw, sh, 0, 0, sw, sh);
+      }
 
+      // JPEG 没有透明通道，先铺白底
       const mime = this.mime === 'image/png' ? 'image/png' : 'image/jpeg';
-      const blob = await new Promise((resolve) => out.toBlob(resolve, mime, 0.92));
+      const finalCanvas = document.createElement('canvas');
+      finalCanvas.width = out.width;
+      finalCanvas.height = out.height;
+      const xctx = finalCanvas.getContext('2d');
+      if (mime === 'image/jpeg') {
+        xctx.fillStyle = '#ffffff';
+        xctx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
+      }
+      xctx.drawImage(out, 0, 0);
+
+      const blob = await new Promise((resolve) => finalCanvas.toBlob(resolve, mime, 0.92));
       if (!blob) throw new Error('导出图片失败');
 
+      this.saving = false;
       await this.options.onSave(blob);
       this.close();
     } catch (err) {
@@ -2205,6 +2338,7 @@ class RotateImageModal extends Modal {
   }
 
   onClose() {
+    if (this._raf) cancelAnimationFrame(this._raf);
     this.contentEl.empty();
   }
 }
