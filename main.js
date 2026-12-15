@@ -2075,14 +2075,29 @@ class RotateImageModal extends Modal {
 
   async onOpen() {
     const { contentEl } = this;
+    // 固定窗口宽度，避免旋转后弹窗宽度跟着图变
+    this.modalEl.style.width = '720px';
+    this.modalEl.style.maxWidth = '92vw';
+
     contentEl.createEl('h3', { text: '编辑图片（旋转）' });
 
-    this.canvasEl = contentEl.createEl('canvas');
+    // 固定高度的预览舞台：图片按比例缩放居中，旋转时舞台尺寸不变，按钮行也就不会跳
+    this.stageEl = contentEl.createEl('div');
+    this.stageEl.style.height = 'min(58vh, 460px)';
+    this.stageEl.style.display = 'flex';
+    this.stageEl.style.alignItems = 'center';
+    this.stageEl.style.justifyContent = 'center';
+    this.stageEl.style.overflow = 'hidden';
+    this.stageEl.style.background = 'var(--background-secondary)';
+    this.stageEl.style.borderRadius = '8px';
+    this.stageEl.style.margin = '0 0 12px';
+
+    this.canvasEl = this.stageEl.createEl('canvas');
     this.canvasEl.style.maxWidth = '100%';
+    this.canvasEl.style.maxHeight = '100%';
+    this.canvasEl.style.width = 'auto';
     this.canvasEl.style.height = 'auto';
     this.canvasEl.style.display = 'block';
-    this.canvasEl.style.margin = '0 auto 12px';
-    this.canvasEl.style.borderRadius = '8px';
 
     this.hintEl = contentEl.createEl('p', { text: '加载中…', cls: 'setting-item-description' });
 
@@ -2103,7 +2118,7 @@ class RotateImageModal extends Modal {
       const blob = new Blob([new Uint8Array(res.arrayBuffer)]);
       this.mime = blob.type || 'image/jpeg';
       this.bitmap = await createImageBitmap(blob);
-      this.hintEl.setText('原图 ' + this.bitmap.width + ' × ' + this.bitmap.height + '；保存会覆盖云端文件');
+      this.updateHint();
       this.render();
     } catch (err) {
       this.hintEl.setText('加载失败：' + ((err && err.message) || err));
@@ -2111,8 +2126,21 @@ class RotateImageModal extends Modal {
     }
   }
 
+  /** 提示文字：原图尺寸 → 保存后的尺寸 */
+  updateHint() {
+    if (!this.bitmap) return;
+    const swap = this.rotation === 90 || this.rotation === 270;
+    const w = swap ? this.bitmap.height : this.bitmap.width;
+    const h = swap ? this.bitmap.width : this.bitmap.height;
+    this.hintEl.setText(
+      '原图 ' + this.bitmap.width + ' × ' + this.bitmap.height +
+        '　→　保存为 ' + w + ' × ' + h + '；保存会覆盖云端文件'
+    );
+  }
+
   rotateBy(deg) {
     this.rotation = (this.rotation + deg + 360) % 360;
+    this.updateHint();
     this.render();
   }
 
