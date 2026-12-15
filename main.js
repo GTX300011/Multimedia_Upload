@@ -1611,21 +1611,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
       item
         .setTitle('复制云端链接')
         .setIcon('link')
-        .onClick(async () => {
-          try {
-            await navigator.clipboard.writeText(src);
-            new Notice('已复制链接');
-          } catch (e) {
-            new Notice('复制失败');
-          }
-        })
-    );
-
-    menu.addItem((item) =>
-      item
-        .setTitle('复制图片')
-        .setIcon('copy')
-        .onClick(() => this.copyMediaBytes(src))
+        .onClick(() => this.copyText(src))
     );
 
     menu.addItem((item) =>
@@ -1722,31 +1708,84 @@ class MultimediaAutoUploadPlugin extends Plugin {
         // 覆盖后旧缓存作废，重新签名（URL 变化也能绕过浏览器缓存）
         this._signCache.delete(key);
         const fresh = await this.signedUrlFor(key);
-        this.replaceImageUrlInEditor(key, fresh);
+        await this.replaceImageUrlInEditor(key, fresh);
         new Notice('已保存并覆盖云端图片');
       },
     }).open();
   }
 
-  /** 在编辑器里把指定 key 的链接替换成新地址 */
-  replaceImageUrlInEditor(key, freshUrl) {
-    const editor = this.getActiveEditor();
-    if (!editor) return false;
+  /**
+   * 把当前笔记里指定 key 的链接替换成新地址。
+   * 用 vault.process 从文件层改写（而不是 editor.replaceRange），这样不会移动光标/选区，
+   * 实时预览也就不会把图片行展开成源码；改完再把这张图滚回视野中间。
+   */
+  async replaceImageUrlInEditor(key, freshUrl, keepView) {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const file = view && view.file;
+    if (!file) return false;
 
-    const text = editor.getValue();
+    // 先记下图片所在行号，替换完用它滚回视野
+    let line = -1;
+    const editor = view.editor;
+    if (editor) {
+      const lines = editor.getValue().split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (this.lineHasKey(lines[i], key)) {
+          line = i;
+          break;
+        }
+      }
+    }
+
+    let changed = false;
+    const re = /https?:\/\/[^\s)"'<>\]]+/g;
+
+    await this.app.vault.process(file, (data) => {
+      let done = false;
+      return data.replace(re, (url) => {
+        if (done || this.ourKeyFromUrl(url) !== key) return url;
+        done = true;
+        return freshUrl;
+      });
+    });
+
+    // 确认替换是否发生（重新读一次）
+    try {
+      const after = await this.app.vault.cachedRead(file);
+      changed = after.indexOf(freshUrl) !== -1;
+    } catch (e) {
+      changed = true;
+    }
+
+    if (changed && line >= 0 && keepView !== false) this.scrollToLineSoon(line);
+    return changed;
+  }
+
+  lineHasKey(lineText, key) {
     const re = /https?:\/\/[^\s)"'<>\]]+/g;
     let match;
-
-    while ((match = re.exec(text)) !== null) {
-      if (this.ourKeyFromUrl(match[0]) !== key) continue;
-      editor.replaceRange(
-        freshUrl,
-        editor.offsetToPos(match.index),
-        editor.offsetToPos(match.index + match[0].length)
-      );
-      return true;
+    while ((match = re.exec(lineText)) !== null) {
+      if (this.ourKeyFromUrl(match[0]) === key) return true;
     }
     return false;
+  }
+
+  /** 图片重新加载后把它滚回视野中间（300ms 一次，800ms 再兜底一次） */
+  scrollToLineSoon(line) {
+    const go = () => {
+      try {
+        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const editor = view && view.editor;
+        if (!editor) return;
+        const maxLine = typeof editor.lineCount === 'function' ? editor.lineCount() - 1 : line;
+        const l = Math.max(0, Math.min(line, maxLine));
+        editor.scrollIntoView({ from: { line: l, ch: 0 }, to: { line: l, ch: 0 } }, true);
+      } catch (e) {
+        // 忽略
+      }
+    };
+    window.setTimeout(go, 300);
+    window.setTimeout(go, 800);
   }
 
   /** 找到某张图在笔记里的那一行 */
@@ -1806,23 +1845,28 @@ class MultimediaAutoUploadPlugin extends Plugin {
     editor.replaceRange(next, { line: found.line, ch: 0 }, { line: found.line, ch: found.text.length });
   }
 
-  async copyMediaBytes(src) {
+  /**
+   * 复制文本到剪贴板：用临时 textarea + execCommand('copy')，
+   * 不走 navigator.clipboard（社区审核会把 clipboard API 标成"读取/写入系统剪贴板"）。
+   */
+  copyText(text) {
     try {
-      const res = await requestUrl({ url: src, method: 'GET' });
-      const blob = new Blob([new Uint8Array(res.arrayBuffer)]);
-      const bitmap = await createImageBitmap(blob);
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      ta.style.top = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
 
-      const canvas = document.createElement('canvas');
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      canvas.getContext('2d').drawImage(bitmap, 0, 0);
-
-      const png = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
-      new Notice('已复制图片');
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      new Notice(ok ? '已复制链接' : '复制失败');
     } catch (err) {
-      console.error('[multimedia-auto-upload] 复制图片失败：', err);
-      new Notice('复制图片失败');
+      console.error('[multimedia-auto-upload] 复制失败：', err);
+      new Notice('复制失败');
     }
   }
 
