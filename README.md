@@ -38,7 +38,8 @@ Both plugins use different ids (`obsidian-image-auto-upload-plugin` vs `multimed
 - **Built-in Alibaba Cloud OSS upload.** Native OSS signature V1, so links keep working on your custom domain and can stay valid for years.
 - **Real upload progress.** Files are sent with `XMLHttpRequest` so the notice shows a percentage; if the bucket has no CORS rule, it silently falls back to `requestUrl`.
 - **Unique object names.** Uploads are stored as `20261214-164649-image-a1b2.png`, so pasting the same screenshot twice never overwrites the earlier one.
-- **Right-click image menu.** Right-click an image stored in your OSS bucket to rotate it (90° / 180° / 270°), drag a rectangle to crop it (mouse and touch), and overwrite the cloud object; the menu also has copy cloud link, reset size, and remove.
+- **Right-click image menu.** Right-click an image stored in your OSS bucket to rotate it (90° / 180° / 270° or ±5° fine-tuning), drag a rectangle to crop it (mouse and touch), and overwrite the cloud object; the menu also has copy cloud link, reset size, and remove (optionally deleting the cloud object too).
+- **Batch rotate and orphan cleanup.** Commands to rotate every image in the current note, and to list bucket objects that no Markdown note references so they can be deleted.
 - **Graceful failure.** If PicList is not running or the upload fails, a notice is shown and the file is saved locally using Obsidian's *Default location for new attachments* setting, with a `![[path]]` embed — the same behaviour as Obsidian itself.
 - **Ctrl / Cmd + drop** skips the upload and saves the file locally.
 - **Mixed file types** (for example an image plus a PDF) are left to Obsidian entirely, so unsupported files are never swallowed.
@@ -74,7 +75,7 @@ Pick one upload backend in the settings.
 **Alibaba Cloud OSS (native, built in)**
 
 - Uses OSS signature V1, so links do **not** depend on the host: the same signed URL works on the default endpoint and on your custom domain.
-- Set the access URL to your custom domain (for example `https://cdn.example.com`), the bucket name, and a RAM AccessKey that can `PutObject`/`GetObject` on that bucket.
+- Set the access URL to your custom domain (for example `https://cdn.example.com`), the bucket name, and a RAM AccessKey that can `PutObject`/`GetObject` on that bucket. Add `ListObjects` / `DeleteObject` if you want to clean up unreferenced objects or remove cloud objects from the right-click menu.
 - Private links are signed for **24 hours** by default. Two mechanisms keep them usable: the plugin **re-signs at render time** (so images/videos always display inside Obsidian) and a **background check every 30 minutes** refreshes links in the notes you have open. Both only compute a local HMAC — no network requests, no traffic. Public read works too if the bucket allows anonymous GET.
 - Uploads show a real progress percentage via `XMLHttpRequest`; if CORS is not configured on the bucket it falls back to `requestUrl` without a progress bar.
 

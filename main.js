@@ -741,6 +741,110 @@ async function uploadToOss(cfg, file, fileName, onProgress) {
   return ossPresign(cfg, key);
 }
 
+/* ---------- OSS 其他操作：列举 / 删除 / 旋转 ---------- */
+
+function decodeXmlEntities(s) {
+  return String(s)
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/**
+ * 通用 OSS V1 请求（用于 ListObjects / DeleteObject）。
+ * key 为空表示桶级操作（规范资源为 /bucket/）。
+ */
+async function ossRequest(cfg, method, key, query) {
+  const base = ossBaseUrl(cfg);
+  const bucket = (cfg.bucket || '').trim();
+  if (!bucket) throw new Error('未填写 Bucket');
+  const ak = (cfg.accessKeyId || '').trim();
+  const sk = (cfg.secretAccessKey || '').trim();
+  if (!ak || !sk) throw new Error('未填写 AccessKey ID / Secret');
+
+  const date = new Date().toUTCString();
+  const resource = key ? '/' + bucket + '/' + key : '/' + bucket + '/';
+  const stringToSign = method + '\n\n\n' + date + '\n' + resource;
+  const signature = await hmacSha1Base64(sk, stringToSign);
+
+  let url = base + '/';
+  if (key) url += encodeS3Path(key);
+  if (query) url += '?' + query;
+
+  return requestUrl({
+    url: url,
+    method: method,
+    headers: {
+      Date: date,
+      Authorization: 'OSS ' + ak + ':' + signature,
+    },
+    throw: false,
+  });
+}
+
+/** 列出桶内全部对象（自动翻页，最多 50 页 × 1000） */
+async function ossListAll(cfg) {
+  const out = [];
+  let marker = '';
+
+  for (let page = 0; page < 50; page++) {
+    const params = ['max-keys=1000'];
+    if (marker) params.push('marker=' + encodeURIComponent(marker));
+
+    const res = await ossRequest(cfg, 'GET', '', params.join('&'));
+    if (res.status !== 200) {
+      throw new Error('列举对象失败（HTTP ' + res.status + '）' + extractOssError(res.text));
+    }
+
+    const xml = res.text || '';
+    const blocks = xml.match(/<Contents>[\s\S]*?<\/Contents>/g) || [];
+    for (const block of blocks) {
+      const key = (/<Key>([\s\S]*?)<\/Key>/.exec(block) || [])[1];
+      const size = Number((/<Size>(\d+)<\/Size>/.exec(block) || [])[1] || 0);
+      if (key) out.push({ key: decodeXmlEntities(key), size: size });
+    }
+
+    if (!/<IsTruncated>true<\/IsTruncated>/.test(xml)) break;
+    const next = (/<NextMarker>([\s\S]*?)<\/NextMarker>/.exec(xml) || [])[1];
+    if (!next) break;
+    marker = decodeXmlEntities(next);
+  }
+  return out;
+}
+
+/** 删除一个对象 */
+async function ossDelete(cfg, key) {
+  const res = await ossRequest(cfg, 'DELETE', key);
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error('OSS 删除失败（HTTP ' + res.status + '）' + extractOssError(res.text));
+  }
+}
+
+/** 把 Blob 按 90° 倍数旋转并重新导出（批量旋转用） */
+async function rotateBlob(blob, degrees) {
+  const bitmap = await createImageBitmap(blob);
+  const rot = ((degrees % 360) + 360) % 360;
+  const swap = rot === 90 || rot === 270;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = swap ? bitmap.height : bitmap.width;
+  canvas.height = swap ? bitmap.width : bitmap.height;
+
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.save();
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate((rot * Math.PI) / 180);
+  ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
+  ctx.restore();
+
+  const mime = blob.type === 'image/png' ? 'image/png' : 'image/jpeg';
+  return new Promise((resolve) => canvas.toBlob(resolve, mime, 0.92));
+}
+
 /* =============================================================================
  * 四、插件主体
  * ========================================================================== */
@@ -820,6 +924,24 @@ class MultimediaAutoUploadPlugin extends Plugin {
       name: '替换整个仓库的旧图床链接',
       callback: () => {
         this.rewriteLegacyLinksInVault();
+      },
+    });
+
+    // 批量旋转当前笔记里的 OSS 图片
+    this.addCommand({
+      id: 'batch-rotate-images',
+      name: '批量旋转当前笔记的图片',
+      callback: () => {
+        this.chooseBatchRotate();
+      },
+    });
+
+    // 对比桶内对象与笔记引用，清理没人引用的对象
+    this.addCommand({
+      id: 'cleanup-orphan-objects',
+      name: '清理云端未被引用的对象（死链）',
+      callback: () => {
+        this.cleanupOrphanObjects();
       },
     });
   }
@@ -1517,10 +1639,66 @@ class MultimediaAutoUploadPlugin extends Plugin {
       item
         .setTitle('移除图片')
         .setIcon('trash')
-        .onClick(() => this.removeImage(key))
+        .onClick(() => this.confirmRemoveImage(key))
     );
 
+    // 滚动页面 / 滚轮时自动关闭菜单（和 Obsidian 原生菜单行为一致）
+    const hide = () => menu.hide();
+    const cleanup = () => {
+      window.removeEventListener('wheel', hide, true);
+      window.removeEventListener('scroll', hide, true);
+      window.removeEventListener('resize', hide, true);
+    };
+    window.addEventListener('wheel', hide, true);
+    window.addEventListener('scroll', hide, true);
+    window.addEventListener('resize', hide, true);
+    menu.onHide(() => cleanup());
+
     menu.showAtMouseEvent(evt);
+  }
+
+  /** 移除图片前的确认：可选仅移除笔记，或同时删除云端对象 */
+  async confirmRemoveImage(key) {
+    const refs = await this.findKeyReferences(key);
+    const lines = ['对象：' + key];
+
+    if (refs > 1) {
+      lines.push('注意：仓库里有 ' + refs + ' 篇笔记引用了它，删除云端后其他笔记里的这张图也会失效。');
+    }
+    lines.push('删除云端对象不可恢复（除非桶开启了版本控制）。');
+
+    new RemoveImageModal(this.app, {
+      lines: lines,
+      onNoteOnly: () => this.removeImage(key),
+      onDeleteCloud: async () => {
+        try {
+          await ossDelete(this.settings.oss, key);
+          if (this._signCache) this._signCache.delete(key);
+          this.removeImage(key);
+          new Notice('已删除云端对象并从笔记移除');
+        } catch (err) {
+          console.error('[multimedia-auto-upload] 删除云端对象失败：', err);
+          new Notice('删除失败：' + ((err && err.message) || err));
+        }
+      },
+    }).open();
+  }
+
+  /** 统计仓库里有多少篇笔记引用了这个 key */
+  async findKeyReferences(key) {
+    const encoded = encodeS3Path(key);
+    const files = this.app.vault.getMarkdownFiles();
+    let count = 0;
+
+    for (const file of files) {
+      try {
+        const text = await this.app.vault.cachedRead(file);
+        if (text.indexOf(key) !== -1 || text.indexOf(encoded) !== -1) count += 1;
+      } catch (e) {
+        // 读取失败就跳过
+      }
+    }
+    return count;
   }
 
   getActiveEditor() {
@@ -1646,6 +1824,160 @@ class MultimediaAutoUploadPlugin extends Plugin {
       console.error('[multimedia-auto-upload] 复制图片失败：', err);
       new Notice('复制图片失败');
     }
+  }
+
+  /* ------------------------- 批量旋转 / 死链清理 ------------------------- */
+
+  /** 当前笔记里出现的 OSS 图片 key（去重、只取图片扩展名） */
+  getOssImageKeysInEditor() {
+    const editor = this.getActiveEditor();
+    if (!editor) return [];
+
+    const text = editor.getValue();
+    const re = /https?:\/\/[^\s)"'<>\]]+/g;
+    const keys = [];
+    const seen = new Set();
+    let match;
+
+    while ((match = re.exec(text)) !== null) {
+      const key = this.ourKeyFromUrl(match[0]);
+      if (!key || seen.has(key)) continue;
+      if (!/\.(png|jpe?g|webp|bmp|gif)$/i.test(key)) continue;
+      seen.add(key);
+      keys.push(key);
+    }
+    return keys;
+  }
+
+  chooseBatchRotate() {
+    if (this.settings.provider !== 'oss') {
+      new Notice('仅 OSS 上传方式可用');
+      return;
+    }
+    if (!this.getActiveEditor()) {
+      new Notice('请在编辑模式下使用');
+      return;
+    }
+    const keys = this.getOssImageKeysInEditor();
+    if (!keys.length) {
+      new Notice('当前笔记里没有 OSS 图片');
+      return;
+    }
+    new BatchRotateModal(this.app, keys.length, (deg) => this.runBatchRotate(deg)).open();
+  }
+
+  async runBatchRotate(deg) {
+    const editor = this.getActiveEditor();
+    if (!editor) return;
+
+    const keys = this.getOssImageKeysInEditor();
+    if (!keys.length) return;
+
+    const notice = new Notice('批量旋转中…', 0);
+    let ok = 0;
+    let fail = 0;
+
+    try {
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        notice.setMessage('批量旋转 (' + (i + 1) + '/' + keys.length + ')：' + key);
+        try {
+          const cfg = this.settings.oss;
+          const srcUrl = await ossPresign(cfg, key);
+          const res = await requestUrl({ url: srcUrl, method: 'GET' });
+          const type = /\.png$/i.test(key) ? 'image/png' : 'image/jpeg';
+          const blob = new Blob([new Uint8Array(res.arrayBuffer)], { type: type });
+
+          const rotated = await rotateBlob(blob, deg);
+          if (!rotated) throw new Error('旋转导出失败');
+
+          await ossPut(cfg, await rotated.arrayBuffer(), key, rotated.type || type);
+
+          if (this._signCache) this._signCache.delete(key);
+          await this.replaceImageUrlInEditor(key, await this.signedUrlFor(key));
+          ok += 1;
+        } catch (err) {
+          fail += 1;
+          console.error('[multimedia-auto-upload] 批量旋转失败：', key, err);
+        }
+      }
+    } finally {
+      notice.hide();
+    }
+
+    new Notice('批量旋转完成：成功 ' + ok + ' 张' + (fail ? '，失败 ' + fail + ' 张' : ''));
+  }
+
+  /** 对比桶内对象与整个仓库的 Markdown 引用，找出没人引用的对象并删除 */
+  async cleanupOrphanObjects() {
+    if (this.settings.provider !== 'oss') {
+      new Notice('仅 OSS 上传方式可用');
+      return;
+    }
+
+    const scan = new Notice('正在扫描笔记与对象存储…', 0);
+    let orphans = [];
+    let totalObjects = 0;
+
+    try {
+      const linked = new Set();
+      const files = this.app.vault.getMarkdownFiles();
+      const re = /https?:\/\/[^\s)"'<>\]]+/g;
+
+      for (const file of files) {
+        let text = '';
+        try {
+          text = await this.app.vault.cachedRead(file);
+        } catch (e) {
+          continue;
+        }
+        let match;
+        while ((match = re.exec(text)) !== null) {
+          const key = this.ourKeyFromUrl(match[0]);
+          if (key) linked.add(key);
+        }
+      }
+
+      const objects = await ossListAll(this.settings.oss);
+      totalObjects = objects.length;
+      orphans = objects.filter((o) => !linked.has(o.key));
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 扫描失败：', err);
+      new Notice('扫描失败：' + ((err && err.message) || err));
+      return;
+    } finally {
+      scan.hide();
+    }
+
+    if (!orphans.length) {
+      new Notice('没有发现未被引用的对象（共 ' + totalObjects + ' 个对象）');
+      return;
+    }
+
+    new OrphanModal(this.app, orphans, totalObjects, async (selected) => {
+      const notice = new Notice('正在删除…', 0);
+      let ok = 0;
+      let fail = 0;
+
+      try {
+        for (let i = 0; i < selected.length; i++) {
+          const obj = selected[i];
+          notice.setMessage('删除 (' + (i + 1) + '/' + selected.length + ')：' + obj.key);
+          try {
+            await ossDelete(this.settings.oss, obj.key);
+            if (this._signCache) this._signCache.delete(obj.key);
+            ok += 1;
+          } catch (err) {
+            fail += 1;
+            console.error('[multimedia-auto-upload] 删除失败：', obj.key, err);
+          }
+        }
+      } finally {
+        notice.hide();
+      }
+
+      new Notice('删除完成：成功 ' + ok + ' 个' + (fail ? '，失败 ' + fail + ' 个' : ''));
+    }).open();
   }
 
   /* ------------------------- 设置面板用的辅助方法 ------------------------- */
@@ -2075,6 +2407,9 @@ class RotateImageModal extends Modal {
     this.dragging = false;
     this.dragStart = null;
     this._raf = 0;
+    this.freeAngle = 0; // 自由角度（±5° 纠偏）
+    this._viewW = 0;
+    this._viewH = 0;
   }
 
   async onOpen() {
@@ -2120,6 +2455,22 @@ class RotateImageModal extends Modal {
       .addButton((b) => b.setButtonText('重置裁剪').onClick(() => this.resetCrop()));
 
     new Setting(contentEl)
+      .setName('微调角度（±5° 纠偏）')
+      .setDesc('0° 表示不微调；拖动滑块后图片会按角度旋转，边缘补白。')
+      .addSlider((s) =>
+        s
+          .setLimits(-5, 5, 0.1)
+          .setValue(0)
+          .setDynamicTooltip()
+          .onChange((value) => {
+            this.freeAngle = value;
+            this.sel = null;
+            this.render();
+            this.updateHint();
+          })
+      );
+
+    new Setting(contentEl)
       .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
       .addButton((b) => {
         this.saveBtn = b;
@@ -2139,13 +2490,66 @@ class RotateImageModal extends Modal {
     }
   }
 
-  /** 旋转后的画布尺寸 */
+  /** 旋转（含自由角度）后的画布尺寸 */
   rotatedSize() {
     const swap = this.rotation === 90 || this.rotation === 270;
+    const bw = swap ? this.bitmap.height : this.bitmap.width;
+    const bh = swap ? this.bitmap.width : this.bitmap.height;
+
+    const deg = this.freeAngle || 0;
+    if (!deg) return { w: bw, h: bh };
+
+    const rad = (deg * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
     return {
-      w: swap ? this.bitmap.height : this.bitmap.width,
-      h: swap ? this.bitmap.width : this.bitmap.height,
+      w: Math.ceil(bw * cos + bh * sin),
+      h: Math.ceil(bw * sin + bh * cos),
     };
+  }
+
+  /** 生成「90° 旋转 + 自由角度」后的完整画布（预览和保存共用） */
+  buildView() {
+    const rot = this.rotation;
+    const w = this.bitmap.width;
+    const h = this.bitmap.height;
+    const swap = rot === 90 || rot === 270;
+    const bw = swap ? h : w;
+    const bh = swap ? w : h;
+
+    const base = document.createElement('canvas');
+    base.width = bw;
+    base.height = bh;
+    const bctx = base.getContext('2d');
+    bctx.save();
+    bctx.translate(bw / 2, bh / 2);
+    bctx.rotate((rot * Math.PI) / 180);
+    bctx.drawImage(this.bitmap, -w / 2, -h / 2);
+    bctx.restore();
+
+    const deg = this.freeAngle || 0;
+    if (!deg) return base;
+
+    const rad = (deg * Math.PI) / 180;
+    const cos = Math.abs(Math.cos(rad));
+    const sin = Math.abs(Math.sin(rad));
+    const ow = Math.ceil(bw * cos + bh * sin);
+    const oh = Math.ceil(bw * sin + bh * cos);
+
+    const out = document.createElement('canvas');
+    out.width = ow;
+    out.height = oh;
+    const ctx = out.getContext('2d');
+    if (this.mime !== 'image/png') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, ow, oh);
+    }
+    ctx.save();
+    ctx.translate(ow / 2, oh / 2);
+    ctx.rotate(rad);
+    ctx.drawImage(base, -bw / 2, -bh / 2);
+    ctx.restore();
+    return out;
   }
 
   /** 提示文字：原图尺寸 → 保存后的尺寸 */
@@ -2240,21 +2644,15 @@ class RotateImageModal extends Modal {
 
   render() {
     if (!this.bitmap) return;
-    const rot = this.rotation;
-    const w = this.bitmap.width;
-    const h = this.bitmap.height;
-    const size = this.rotatedSize();
+    const view = this.buildView();
+    const size = { w: view.width, h: view.height };
 
     this.canvasEl.width = size.w;
     this.canvasEl.height = size.h;
 
     const ctx = this.canvasEl.getContext('2d');
     ctx.clearRect(0, 0, size.w, size.h);
-    ctx.save();
-    ctx.translate(size.w / 2, size.h / 2);
-    ctx.rotate((rot * Math.PI) / 180);
-    ctx.drawImage(this.bitmap, -w / 2, -h / 2);
-    ctx.restore();
+    ctx.drawImage(view, 0, 0);
 
     // 裁剪框：框外压暗，框边描白
     if (this.sel) {
@@ -2273,7 +2671,7 @@ class RotateImageModal extends Modal {
 
   async save() {
     if (this.saving || !this.bitmap) return;
-    if (this.rotation === 0 && !this.sel) {
+    if (this.rotation === 0 && !this.sel && !this.freeAngle) {
       this.close();
       return;
     }
@@ -2282,21 +2680,8 @@ class RotateImageModal extends Modal {
     this.saveBtn.setDisabled(true).setButtonText('保存中…');
 
     try {
-      const rot = this.rotation;
-      const w = this.bitmap.width;
-      const h = this.bitmap.height;
-      const size = this.rotatedSize();
-
-      // 第一步：把旋转后的完整画面画到临时画布
-      const full = document.createElement('canvas');
-      full.width = size.w;
-      full.height = size.h;
-      const fctx = full.getContext('2d');
-      fctx.save();
-      fctx.translate(size.w / 2, size.h / 2);
-      fctx.rotate((rot * Math.PI) / 180);
-      fctx.drawImage(this.bitmap, -w / 2, -h / 2);
-      fctx.restore();
+      // 第一步：拿到「90° 旋转 + 自由角度」后的完整画面
+      const full = this.buildView();
 
       // 第二步：有裁剪框就从旋转后的画面里裁出来
       let out = full;
@@ -2339,6 +2724,137 @@ class RotateImageModal extends Modal {
 
   onClose() {
     if (this._raf) cancelAnimationFrame(this._raf);
+    this.contentEl.empty();
+  }
+}
+
+/* =============================================================================
+ * 八、移除图片确认 / 批量旋转 / 死链清理 弹窗
+ * ========================================================================== */
+
+class RemoveImageModal extends Modal {
+  constructor(app, options) {
+    super(app);
+    this.options = options;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h3', { text: '移除图片' });
+    (this.options.lines || []).forEach((line) => contentEl.createEl('p', { text: line }));
+
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
+      .addButton((b) =>
+        b.setButtonText('仅移除笔记').onClick(() => {
+          this.close();
+          this.options.onNoteOnly();
+        })
+      )
+      .addButton((b) =>
+        b
+          .setButtonText('移除并删除云端')
+          .setWarning()
+          .onClick(() => {
+            this.close();
+            this.options.onDeleteCloud();
+          })
+      );
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class BatchRotateModal extends Modal {
+  constructor(app, count, onPick) {
+    super(app);
+    this.count = count;
+    this.onPick = onPick;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h3', { text: '批量旋转当前笔记的图片' });
+    contentEl.createEl('p', {
+      text: '将旋转这篇笔记里的 ' + this.count + ' 张 OSS 图片，并覆盖云端对象（不可恢复）。',
+    });
+
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
+      .addButton((b) =>
+        b.setButtonText('↺ 全部左转 90°').onClick(() => {
+          this.close();
+          this.onPick(-90);
+        })
+      )
+      .addButton((b) =>
+        b.setButtonText('↻ 全部右转 90°').setCta().onClick(() => {
+          this.close();
+          this.onPick(90);
+        })
+      )
+      .addButton((b) =>
+        b.setButtonText('⟲ 全部 180°').onClick(() => {
+          this.close();
+          this.onPick(180);
+        })
+      );
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+class OrphanModal extends Modal {
+  constructor(app, orphans, totalObjects, onDelete) {
+    super(app);
+    this.orphans = orphans;
+    this.totalObjects = totalObjects;
+    this.onDelete = onDelete;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    const totalSize = this.orphans.reduce((sum, o) => sum + (o.size || 0), 0);
+
+    contentEl.createEl('h3', { text: '清理未被引用的云端对象' });
+    contentEl.createEl('p', {
+      text:
+        '桶里共 ' + this.totalObjects + ' 个对象，其中 ' + this.orphans.length +
+        ' 个没有被任何 Markdown 笔记引用，合计 ' + (totalSize / 1024).toFixed(1) + ' KB。',
+    });
+    contentEl.createEl('p', {
+      text: '只扫描了笔记里的 OSS 链接；如果这些对象还在别处使用（网页、其他工具），请不要删除。',
+    });
+
+    const listEl = contentEl.createEl('pre');
+    listEl.style.maxHeight = '220px';
+    listEl.style.overflow = 'auto';
+    listEl.style.fontSize = '12px';
+    listEl.setText(
+      this.orphans
+        .slice(0, 100)
+        .map((o) => o.key + '  (' + o.size + ' B)')
+        .join('\n') + (this.orphans.length > 100 ? '\n… 还有 ' + (this.orphans.length - 100) + ' 个' : '')
+    );
+
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
+      .addButton((b) =>
+        b
+          .setButtonText('删除这 ' + this.orphans.length + ' 个对象')
+          .setWarning()
+          .onClick(() => {
+            this.close();
+            this.onDelete(this.orphans);
+          })
+      );
+  }
+
+  onClose() {
     this.contentEl.empty();
   }
 }
