@@ -29,7 +29,7 @@
 
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice, Modal, requestUrl } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, Modal, Menu, MarkdownView, requestUrl } = require('obsidian');
 
 /* =============================================================================
  * 一、配置区
@@ -780,6 +780,12 @@ class MultimediaAutoUploadPlugin extends Plugin {
     // 方式二：监听 DOM 的 src 变化（原地修改链接、长期开着同一篇笔记时走这条）
     this.startMediaWatcher();
 
+    // ---- 图片右键菜单：旋转 / 复制链接 / 移除 / 重置大小 ----
+    // 用原生 addEventListener 确保是捕获阶段，能抢在 Obsidian 自带菜单之前
+    const onContextMenu = (evt) => this.onMediaContextMenu(evt);
+    document.addEventListener('contextmenu', onContextMenu, true);
+    this.register(() => document.removeEventListener('contextmenu', onContextMenu, true));
+
     // ---- B：只对「当前打开着的笔记」做定期检查 ----
     // 检查的是链接里的 Expires 时间戳（本地判断，不发请求、不产生流量）。
     this.app.workspace.onLayoutReady(() => {
@@ -1447,6 +1453,201 @@ class MultimediaAutoUploadPlugin extends Plugin {
     if (total > 0) console.info('[multimedia-auto-upload] 已自动续期 ' + total + ' 条链接');
   }
 
+  /* ------------------------- 图片右键菜单 / 编辑 ------------------------- */
+
+  /** 右键图片：只拦我们自己桶里的媒体 */
+  onMediaContextMenu(evt) {
+    if (this.settings.provider !== 'oss') return;
+    const target = evt.target;
+    if (!target || typeof target.closest !== 'function') return;
+
+    const media = target.closest('img, video, audio');
+    if (!media) return;
+
+    const src = media.getAttribute('src');
+    const key = this.ourKeyFromUrl(src);
+    if (!key) return;
+
+    evt.preventDefault();
+    evt.stopPropagation();
+    this.showMediaMenu(evt, media, key, src);
+  }
+
+  showMediaMenu(evt, media, key, src) {
+    const menu = new Menu();
+
+    if (media.tagName === 'IMG') {
+      menu.addItem((item) =>
+        item
+          .setTitle('编辑图片（旋转）')
+          .setIcon('rotate-cw')
+          .onClick(() => this.openRotateModal(key, src))
+      );
+    }
+
+    menu.addItem((item) =>
+      item
+        .setTitle('复制云端链接')
+        .setIcon('link')
+        .onClick(async () => {
+          try {
+            await navigator.clipboard.writeText(src);
+            new Notice('已复制链接');
+          } catch (e) {
+            new Notice('复制失败');
+          }
+        })
+    );
+
+    menu.addItem((item) =>
+      item
+        .setTitle('复制图片')
+        .setIcon('copy')
+        .onClick(() => this.copyMediaBytes(src))
+    );
+
+    menu.addItem((item) =>
+      item
+        .setTitle('重置大小')
+        .setIcon('maximize')
+        .onClick(() => this.resetImageSize(key))
+    );
+
+    menu.addItem((item) =>
+      item
+        .setTitle('移除图片')
+        .setIcon('trash')
+        .onClick(() => this.removeImage(key))
+    );
+
+    menu.showAtMouseEvent(evt);
+  }
+
+  getActiveEditor() {
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    return view && view.editor ? view.editor : null;
+  }
+
+  /** 打开旋转弹窗，保存时覆盖云端对象并更新笔记里的链接 */
+  openRotateModal(key, src) {
+    if (!this.getActiveEditor()) {
+      new Notice('请在编辑模式下使用');
+      return;
+    }
+
+    new RotateImageModal(this.app, {
+      src: src,
+      onSave: async (blob) => {
+        const cfg = this.settings.oss;
+        await ossPut(cfg, await blob.arrayBuffer(), key, blob.type || 'image/jpeg');
+
+        // 覆盖后旧缓存作废，重新签名（URL 变化也能绕过浏览器缓存）
+        this._signCache.delete(key);
+        const fresh = await this.signedUrlFor(key);
+        this.replaceImageUrlInEditor(key, fresh);
+        new Notice('已保存并覆盖云端图片');
+      },
+    }).open();
+  }
+
+  /** 在编辑器里把指定 key 的链接替换成新地址 */
+  replaceImageUrlInEditor(key, freshUrl) {
+    const editor = this.getActiveEditor();
+    if (!editor) return false;
+
+    const text = editor.getValue();
+    const re = /https?:\/\/[^\s)"'<>\]]+/g;
+    let match;
+
+    while ((match = re.exec(text)) !== null) {
+      if (this.ourKeyFromUrl(match[0]) !== key) continue;
+      editor.replaceRange(
+        freshUrl,
+        editor.offsetToPos(match.index),
+        editor.offsetToPos(match.index + match[0].length)
+      );
+      return true;
+    }
+    return false;
+  }
+
+  /** 找到某张图在笔记里的那一行 */
+  findImageLine(key) {
+    const editor = this.getActiveEditor();
+    if (!editor) return null;
+
+    const lines = editor.getValue().split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const re = /https?:\/\/[^\s)"'<>\]]+/g;
+      let match;
+      while ((match = re.exec(lines[i])) !== null) {
+        if (this.ourKeyFromUrl(match[0]) === key) {
+          return { line: i, text: lines[i], url: match[0] };
+        }
+      }
+    }
+    return null;
+  }
+
+  removeImage(key) {
+    const editor = this.getActiveEditor();
+    const found = this.findImageLine(key);
+    if (!editor || !found) {
+      new Notice('没找到对应的图片');
+      return;
+    }
+
+    const line = found.text;
+    const md = /!\[[^\]]*\]\([^)]*\)/g;
+    let match;
+
+    while ((match = md.exec(line)) !== null) {
+      if (match[0].indexOf(found.url) === -1) continue;
+      editor.replaceRange(
+        line.replace(match[0], ''),
+        { line: found.line, ch: 0 },
+        { line: found.line, ch: line.length }
+      );
+      return;
+    }
+
+    // HTML 形式：整行删掉
+    editor.replaceRange('', { line: found.line, ch: 0 }, { line: found.line + 1, ch: 0 });
+  }
+
+  resetImageSize(key) {
+    const editor = this.getActiveEditor();
+    const found = this.findImageLine(key);
+    if (!editor || !found) return;
+
+    const next = found.text.replace(/(!\[[^\]]*?)\|\d+(\]\()/g, '$1$2');
+    if (next === found.text) {
+      new Notice('这张图没有设置尺寸');
+      return;
+    }
+    editor.replaceRange(next, { line: found.line, ch: 0 }, { line: found.line, ch: found.text.length });
+  }
+
+  async copyMediaBytes(src) {
+    try {
+      const res = await requestUrl({ url: src, method: 'GET' });
+      const blob = new Blob([new Uint8Array(res.arrayBuffer)]);
+      const bitmap = await createImageBitmap(blob);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      canvas.getContext('2d').drawImage(bitmap, 0, 0);
+
+      const png = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+      new Notice('已复制图片');
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 复制图片失败：', err);
+      new Notice('复制图片失败');
+    }
+  }
+
   /* ------------------------- 设置面板用的辅助方法 ------------------------- */
 
   /** 设置面板里的「测试连接」，按当前 provider 分流 */
@@ -1852,6 +2053,127 @@ class ConfirmModal extends Modal {
             this.onConfirm();
           })
       );
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
+
+/* =============================================================================
+ * 七、图片编辑弹窗（旋转；裁剪留给后续版本）
+ * ========================================================================== */
+
+class RotateImageModal extends Modal {
+  constructor(app, options) {
+    super(app);
+    this.options = options;
+    this.rotation = 0;
+    this.bitmap = null;
+    this.saving = false;
+  }
+
+  async onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h3', { text: '编辑图片（旋转）' });
+
+    this.canvasEl = contentEl.createEl('canvas');
+    this.canvasEl.style.maxWidth = '100%';
+    this.canvasEl.style.height = 'auto';
+    this.canvasEl.style.display = 'block';
+    this.canvasEl.style.margin = '0 auto 12px';
+    this.canvasEl.style.borderRadius = '8px';
+
+    this.hintEl = contentEl.createEl('p', { text: '加载中…', cls: 'setting-item-description' });
+
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText('↺ 左转 90°').onClick(() => this.rotateBy(-90)))
+      .addButton((b) => b.setButtonText('↻ 右转 90°').onClick(() => this.rotateBy(90)))
+      .addButton((b) => b.setButtonText('⟲ 180°').onClick(() => this.rotateBy(180)));
+
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
+      .addButton((b) => {
+        this.saveBtn = b;
+        b.setButtonText('保存并覆盖').setCta().onClick(() => this.save());
+      });
+
+    try {
+      const res = await requestUrl({ url: this.options.src, method: 'GET' });
+      const blob = new Blob([new Uint8Array(res.arrayBuffer)]);
+      this.mime = blob.type || 'image/jpeg';
+      this.bitmap = await createImageBitmap(blob);
+      this.hintEl.setText('原图 ' + this.bitmap.width + ' × ' + this.bitmap.height + '；保存会覆盖云端文件');
+      this.render();
+    } catch (err) {
+      this.hintEl.setText('加载失败：' + ((err && err.message) || err));
+      if (this.saveBtn) this.saveBtn.setDisabled(true);
+    }
+  }
+
+  rotateBy(deg) {
+    this.rotation = (this.rotation + deg + 360) % 360;
+    this.render();
+  }
+
+  render() {
+    if (!this.bitmap) return;
+    const rot = this.rotation;
+    const w = this.bitmap.width;
+    const h = this.bitmap.height;
+    const swap = rot === 90 || rot === 270;
+
+    this.canvasEl.width = swap ? h : w;
+    this.canvasEl.height = swap ? w : h;
+
+    const ctx = this.canvasEl.getContext('2d');
+    ctx.clearRect(0, 0, this.canvasEl.width, this.canvasEl.height);
+    ctx.save();
+    ctx.translate(this.canvasEl.width / 2, this.canvasEl.height / 2);
+    ctx.rotate((rot * Math.PI) / 180);
+    ctx.drawImage(this.bitmap, -w / 2, -h / 2);
+    ctx.restore();
+  }
+
+  async save() {
+    if (this.saving || !this.bitmap) return;
+    if (this.rotation === 0) {
+      this.close();
+      return;
+    }
+
+    this.saving = true;
+    this.saveBtn.setDisabled(true).setButtonText('保存中…');
+
+    try {
+      const rot = this.rotation;
+      const w = this.bitmap.width;
+      const h = this.bitmap.height;
+      const swap = rot === 90 || rot === 270;
+
+      const out = document.createElement('canvas');
+      out.width = swap ? h : w;
+      out.height = swap ? w : h;
+
+      const ctx = out.getContext('2d');
+      ctx.save();
+      ctx.translate(out.width / 2, out.height / 2);
+      ctx.rotate((rot * Math.PI) / 180);
+      ctx.drawImage(this.bitmap, -w / 2, -h / 2);
+      ctx.restore();
+
+      const mime = this.mime === 'image/png' ? 'image/png' : 'image/jpeg';
+      const blob = await new Promise((resolve) => out.toBlob(resolve, mime, 0.92));
+      if (!blob) throw new Error('导出图片失败');
+
+      await this.options.onSave(blob);
+      this.close();
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 保存图片失败：', err);
+      new Notice('保存失败：' + ((err && err.message) || err));
+      this.saving = false;
+      this.saveBtn.setDisabled(false).setButtonText('保存并覆盖');
+    }
   }
 
   onClose() {

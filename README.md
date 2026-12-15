@@ -38,6 +38,7 @@ Both plugins use different ids (`obsidian-image-auto-upload-plugin` vs `multimed
 - **Built-in Alibaba Cloud OSS upload.** Native OSS signature V1, so links keep working on your custom domain and can stay valid for years.
 - **Real upload progress.** Files are sent with `XMLHttpRequest` so the notice shows a percentage; if the bucket has no CORS rule, it silently falls back to `requestUrl`.
 - **Unique object names.** Uploads are stored as `20261214-164649-image-a1b2.png`, so pasting the same screenshot twice never overwrites the earlier one.
+- **Right-click image menu.** Right-click an image stored in your OSS bucket to rotate it (90° / 180° / 270°) and overwrite the cloud object, or copy its cloud link, reset its size, or remove it from the note.
 - **Graceful failure.** If PicList is not running or the upload fails, a notice is shown and the file is saved locally using Obsidian's *Default location for new attachments* setting, with a `![[path]]` embed — the same behaviour as Obsidian itself.
 - **Ctrl / Cmd + drop** skips the upload and saves the file locally.
 - **Mixed file types** (for example an image plus a PDF) are left to Obsidian entirely, so unsupported files are never swallowed.
