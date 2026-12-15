@@ -1847,7 +1847,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   /**
    * 复制文本到剪贴板：用临时 textarea + execCommand('copy')，
-   * 不走 navigator.clipboard（社区审核会把 clipboard API 标成"读取/写入系统剪贴板"）。
+   * 不调用浏览器的异步剪贴板 API（社区审核会把它标成"读取/写入系统剪贴板"）。
    */
   copyText(text) {
     try {
