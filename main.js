@@ -1595,10 +1595,19 @@ class MultimediaAutoUploadPlugin extends Plugin {
     this.showMediaMenu(evt, media, key, src);
   }
 
+  mediaLabel(tagName) {
+    if (tagName === 'IMG') return '图片';
+    if (tagName === 'VIDEO') return '视频';
+    if (tagName === 'AUDIO') return '音频';
+    return '媒体';
+  }
+
   showMediaMenu(evt, media, key, src) {
     const menu = new Menu();
+    const isImage = media.tagName === 'IMG';
+    const label = this.mediaLabel(media.tagName);
 
-    if (media.tagName === 'IMG') {
+    if (isImage) {
       menu.addItem((item) =>
         item
           .setTitle('编辑图片（旋转 / 裁剪）')
@@ -1614,18 +1623,42 @@ class MultimediaAutoUploadPlugin extends Plugin {
         .onClick(() => this.copyText(src))
     );
 
-    menu.addItem((item) =>
-      item
-        .setTitle('重置大小')
-        .setIcon('maximize')
-        .onClick(() => this.resetImageSize(key))
-    );
+    if (isImage) {
+      menu.addItem((item) =>
+        item
+          .setTitle('复制图片')
+          .setIcon('copy')
+          .onClick(() => this.copyImageBytes(src))
+      );
+    } else {
+      menu.addItem((item) =>
+        item
+          .setTitle('另存为…')
+          .setIcon('download')
+          .onClick(() => this.saveMediaAs(src, key))
+      );
+      menu.addItem((item) =>
+        item
+          .setTitle('保存到笔记库')
+          .setIcon('folder-input')
+          .onClick(() => this.saveMediaToVault(src, key))
+      );
+    }
+
+    if (isImage) {
+      menu.addItem((item) =>
+        item
+          .setTitle('重置大小')
+          .setIcon('maximize')
+          .onClick(() => this.resetImageSize(key))
+      );
+    }
 
     menu.addItem((item) =>
       item
-        .setTitle('移除图片')
+        .setTitle('移除' + label)
         .setIcon('trash')
-        .onClick(() => this.confirmRemoveImage(key))
+        .onClick(() => this.confirmRemoveImage(key, label))
     );
 
     // 滚动页面 / 滚轮时自动关闭菜单（和 Obsidian 原生菜单行为一致）
@@ -1643,17 +1676,19 @@ class MultimediaAutoUploadPlugin extends Plugin {
     menu.showAtMouseEvent(evt);
   }
 
-  /** 移除图片前的确认：可选仅移除笔记，或同时删除云端对象 */
-  async confirmRemoveImage(key) {
+  /** 移除媒体前的确认：可选仅移除笔记，或同时删除云端对象 */
+  async confirmRemoveImage(key, label) {
+    const kind = label || '图片';
     const refs = await this.findKeyReferences(key);
     const lines = ['对象：' + key];
 
     if (refs > 1) {
-      lines.push('注意：仓库里有 ' + refs + ' 篇笔记引用了它，删除云端后其他笔记里的这张图也会失效。');
+      lines.push('注意：仓库里有 ' + refs + ' 篇笔记引用了它，删除云端后其他笔记里的这个' + kind + '也会失效。');
     }
     lines.push('删除云端对象不可恢复（除非桶开启了版本控制）。');
 
     new RemoveImageModal(this.app, {
+      title: '移除' + kind,
       lines: lines,
       onNoteOnly: () => this.removeImage(key),
       onDeleteCloud: async () => {
@@ -1810,26 +1845,41 @@ class MultimediaAutoUploadPlugin extends Plugin {
     const editor = this.getActiveEditor();
     const found = this.findImageLine(key);
     if (!editor || !found) {
-      new Notice('没找到对应的图片');
+      new Notice('没找到对应的媒体');
       return;
     }
 
     const line = found.text;
+    const url = found.url;
+
+    // 1) Markdown 图片语法 ![alt|size](url)
     const md = /!\[[^\]]*\]\([^)]*\)/g;
     let match;
-
     while ((match = md.exec(line)) !== null) {
-      if (match[0].indexOf(found.url) === -1) continue;
-      editor.replaceRange(
-        line.replace(match[0], ''),
-        { line: found.line, ch: 0 },
-        { line: found.line, ch: line.length }
-      );
+      if (match[0].indexOf(url) === -1) continue;
+      this.replaceLineWith(editor, found.line, line, line.replace(match[0], ''));
       return;
     }
 
-    // HTML 形式：整行删掉
+    // 2) HTML 标签：<img ...> / <video ...>...</video> / <audio ...>...</audio>
+    const tag = /<(img|video|audio)\b[^>]*>[\s\S]*?<\/\1>|<img\b[^>]*\/?>/gi;
+    while ((match = tag.exec(line)) !== null) {
+      if (match[0].indexOf(url) === -1) continue;
+      this.replaceLineWith(editor, found.line, line, line.replace(match[0], ''));
+      return;
+    }
+
+    // 3) 兜底：整行删掉
     editor.replaceRange('', { line: found.line, ch: 0 }, { line: found.line + 1, ch: 0 });
+  }
+
+  /** 把某行替换成 next；如果整行变空就连行一起删掉 */
+  replaceLineWith(editor, lineNo, oldLine, next) {
+    if (next.trim() === '') {
+      editor.replaceRange('', { line: lineNo, ch: 0 }, { line: lineNo + 1, ch: 0 });
+    } else {
+      editor.replaceRange(next, { line: lineNo, ch: 0 }, { line: lineNo, ch: oldLine.length });
+    }
   }
 
   resetImageSize(key) {
@@ -1867,6 +1917,140 @@ class MultimediaAutoUploadPlugin extends Plugin {
     } catch (err) {
       console.error('[multimedia-auto-upload] 复制失败：', err);
       new Notice('复制失败');
+    }
+  }
+
+  /**
+   * 复制图片本身（不是链接）到系统剪贴板。
+   * 桌面端优先 Electron 原生剪贴板（clipboard.writeImage）；
+   * 手机或失败时回退到浏览器异步剪贴板（只接受 PNG，需要 canvas 转一次）。
+   */
+  async copyImageBytes(src) {
+    try {
+      const res = await requestUrl({ url: src, method: 'GET' });
+      const buf = res.arrayBuffer;
+
+      // 1) 桌面：Electron 原生
+      try {
+        if (typeof require === 'function' && typeof Buffer !== 'undefined') {
+          const electron = require('electron');
+          if (electron && electron.clipboard && electron.nativeImage) {
+            const img = electron.nativeImage.createFromBuffer(Buffer.from(buf));
+            if (img && !img.isEmpty()) {
+              electron.clipboard.writeImage(img);
+              new Notice('已复制图片');
+              return;
+            }
+          }
+        }
+      } catch (e) {
+        // 继续走浏览器剪贴板
+      }
+
+      // 2) 回退：浏览器剪贴板（PNG）
+      const blob = new Blob([new Uint8Array(buf)]);
+      const bitmap = await createImageBitmap(blob);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      canvas.getContext('2d').drawImage(bitmap, 0, 0);
+      const png = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!png) throw new Error('导出 PNG 失败');
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+      new Notice('已复制图片');
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 复制图片失败：', err);
+      new Notice('复制图片失败');
+    }
+  }
+
+  /** 根据扩展名给下载/附件用的 MIME */
+  mimeForKey(key) {
+    const map = {
+      mp4: 'video/mp4',
+      webm: 'video/webm',
+      mov: 'video/quicktime',
+      mkv: 'video/x-matroska',
+      m4v: 'video/mp4',
+      avi: 'video/x-msvideo',
+      mp3: 'audio/mpeg',
+      wav: 'audio/wav',
+      m4a: 'audio/mp4',
+      aac: 'audio/aac',
+      flac: 'audio/flac',
+      ogg: 'audio/ogg',
+      opus: 'audio/ogg',
+      png: 'image/png',
+      jpg: 'image/jpeg',
+      jpeg: 'image/jpeg',
+      gif: 'image/gif',
+      webp: 'image/webp',
+      svg: 'image/svg+xml',
+      avif: 'image/avif',
+    };
+    return map[getExtension(key)] || 'application/octet-stream';
+  }
+
+  /** 音频/视频：另存为本地文件（通过浏览器下载） */
+  async saveMediaAs(src, key) {
+    try {
+      const res = await requestUrl({ url: src, method: 'GET' });
+      const blob = new Blob([new Uint8Array(res.arrayBuffer)], { type: this.mimeForKey(key) });
+      const name = key.split('/').pop() || 'media';
+      const url = URL.createObjectURL(blob);
+
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      new Notice('已开始下载：' + name);
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 另存为失败：', err);
+      new Notice('另存为失败：' + ((err && err.message) || err));
+    }
+  }
+
+  /** 音频/视频：下载后存进笔记库的 media/ 目录，并在光标处插入 ![[...]] */
+  async saveMediaToVault(src, key) {
+    try {
+      const res = await requestUrl({ url: src, method: 'GET' });
+      const buf = res.arrayBuffer;
+
+      const baseName = (key.split('/').pop() || 'media').replace(/[\\/:*?"<>|]/g, '_');
+      const dot = baseName.lastIndexOf('.');
+      const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+      const ext = dot > 0 ? baseName.slice(dot) : '';
+
+      const folder = 'media';
+      if (!this.app.vault.getAbstractFileByPath(folder)) {
+        try {
+          await this.app.vault.createFolder(folder);
+        } catch (e) {
+          // 已存在
+        }
+      }
+
+      let path = folder + '/' + baseName;
+      let n = 2;
+      while (this.app.vault.getAbstractFileByPath(path)) {
+        path = folder + '/' + stem + '-' + n + ext;
+        n += 1;
+      }
+
+      await this.app.vault.createBinary(path, buf);
+
+      const editor = this.getActiveEditor();
+      if (editor) editor.replaceSelection('![[' + path + ']]');
+
+      new Notice('已保存到笔记库：' + path);
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 保存到笔记库失败：', err);
+      new Notice('保存到笔记库失败：' + ((err && err.message) || err));
     }
   }
 
@@ -2905,7 +3089,7 @@ class RemoveImageModal extends Modal {
 
   onOpen() {
     const { contentEl } = this;
-    contentEl.createEl('h3', { text: '移除图片' });
+    contentEl.createEl('h3', { text: this.options.title || '移除图片' });
     (this.options.lines || []).forEach((line) => contentEl.createEl('p', { text: line }));
 
     new Setting(contentEl)

@@ -38,7 +38,8 @@ Both plugins use different ids (`obsidian-image-auto-upload-plugin` vs `multimed
 - **Built-in Alibaba Cloud OSS upload.** Native OSS signature V1, so links keep working on your custom domain and can stay valid for years.
 - **Real upload progress.** Files are sent with `XMLHttpRequest` so the notice shows a percentage; if the bucket has no CORS rule, it silently falls back to `requestUrl`.
 - **Unique object names.** Uploads are stored as `20261214-164649-image-a1b2.png`, so pasting the same screenshot twice never overwrites the earlier one.
-- **Right-click image menu.** Right-click an image stored in your OSS bucket to rotate it (90° / 180° / 270° or ±5° fine-tuning), drag a rectangle to crop it (mouse and touch), and overwrite the cloud object; the menu also has copy cloud link, reset size, and remove (optionally deleting the cloud object too).
+- **Right-click image menu.** Right-click an image stored in your OSS bucket to rotate it (90° / 180° / 270° or ±5° fine-tuning), drag a rectangle to crop it (mouse and touch), and overwrite the cloud object; the menu also has copy cloud link, copy image, reset size, and remove (optionally deleting the cloud object too).
+- **Right-click audio/video menu.** Copy cloud link, Save as… (download the file), Save to vault (store it under `media/` and insert `![[...]]`), or remove it (optionally deleting the cloud object).
 - **Batch rotate and orphan cleanup.** Commands to rotate every image in the current note, and to list bucket objects that no Markdown note references so they can be deleted.
 - **Graceful failure.** If PicList is not running or the upload fails, a notice is shown and the file is saved locally using Obsidian's *Default location for new attachments* setting, with a `![[path]]` embed — the same behaviour as Obsidian itself.
 - **Ctrl / Cmd + drop** skips the upload and saves the file locally.
