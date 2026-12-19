@@ -29,7 +29,7 @@
 
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice, Modal, Menu, MarkdownView, requestUrl } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, Modal, Menu, MarkdownView, TFile, normalizePath, requestUrl } = require('obsidian');
 
 /* =============================================================================
  * 一、配置区
@@ -56,6 +56,12 @@ const DEFAULT_SETTINGS = {
     publicBaseUrl: '', // 公共读时的前缀，留空则用 endpoint
     pathPrefix: 'obsidian',
     legacyBaseUrl: '', // 旧图床前缀（如雨云），用于「替换旧链接」命令
+    backupOriginal: true, // 覆盖（旋转/裁剪/批量旋转）前，把原图另存到 _originals/
+    compressImages: false, // 上传前压缩图片
+    imageQuality: 82, // 压缩质量（1-100）
+    maxImageWidth: 0, // 压缩时最大宽度（px），0 = 不限制
+    convertWebp: false, // 压缩时转成 WebP（扩展名也会改）
+    stripExif: false, // 上传前重新编码去掉 EXIF（含 GPS）
   },
   // S3 兼容存储配置（provider === 's3' 时使用）
   s3: {
@@ -219,11 +225,11 @@ function randomId() {
 }
 
 /** 按类型生成插入正文的最终内容 */
-function buildMarkup(kind, url) {
+function buildMarkup(kind, url, alt) {
   if (kind === 'image') {
     // URL 里如果有空格或括号，用 <> 包起来，Markdown 才能正确识别
     const safe = /[\s()<>]/.test(url) ? '<' + url.replace(/>/g, '%3E') + '>' : url;
-    return '![](' + safe + ')';
+    return '![' + (alt || '') + '](' + safe + ')';
   }
   const attr = String(url).replace(/"/g, '&quot;');
   if (kind === 'audio') return '<audio controls src="' + attr + '"></audio>';
@@ -630,10 +636,13 @@ function extractOssError(text) {
   return m ? '：' + m[1].trim() : '';
 }
 
+let ACTIVE_XHR = null; // 当前正在跑的 XHR，取消上传时用于 abort()
+
 /** XHR 上传：能拿到真实进度；失败时抛出 __fallback，交给 requestUrl 重试 */
 function xhrSend(method, url, headers, body, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    ACTIVE_XHR = xhr;
     xhr.open(method, url, true);
     Object.keys(headers).forEach((name) => xhr.setRequestHeader(name, headers[name]));
 
@@ -643,14 +652,21 @@ function xhrSend(method, url, headers, body, onProgress) {
       };
     }
 
-    xhr.onload = () => resolve({ status: xhr.status, text: xhr.responseText || '' });
-    const fail = (message) => {
+    xhr.onload = () => {
+      if (ACTIVE_XHR === xhr) ACTIVE_XHR = null;
+      resolve({ status: xhr.status, text: xhr.responseText || '' });
+    };
+    const fail = (message, cancelled) => {
+      if (ACTIVE_XHR === xhr) ACTIVE_XHR = null;
       const err = new Error(message);
-      err.__fallback = true;
+      if (cancelled) err.__cancelled = true;
+      else err.__fallback = true;
       reject(err);
     };
     xhr.onerror = () => fail('XHR 网络错误（可能是 CORS 未配置）');
     xhr.ontimeout = () => fail('XHR 超时');
+    xhr.onabort = () => fail('已取消上传', true);
+    xhr.onsuccess = null;
 
     xhr.send(body);
   });
@@ -685,6 +701,7 @@ async function ossPut(cfg, body, key, contentType, onProgress) {
       if (res.status >= 200 && res.status < 300) return;
       throw new Error('OSS 上传失败（HTTP ' + res.status + '）' + extractOssError(res.text));
     } catch (err) {
+      if (err && err.__cancelled) throw err; // 用户取消：不再回退重试
       if (!err || !err.__fallback) throw err; // 签名/权限错误直接抛，不做无意义重试
       // 否则（CORS / 网络）落到下面用 requestUrl 再试一次
     }
@@ -901,6 +918,28 @@ class MultimediaAutoUploadPlugin extends Plugin {
       }, 30 * 60 * 1000)
     );
 
+    // ---- 状态栏：上传进度 ----
+    try {
+      this._statusBarEl = this.addStatusBarItem();
+      this._statusBarEl.style.display = 'none';
+    } catch (e) {}
+
+    // ---- 本地附件一键上云 ----
+    this.addCommand({
+      id: 'upload-local-attachments-note',
+      name: '上传当前笔记的本地附件到云端',
+      editorCallback: (editor) => {
+        this.uploadLocalAttachmentsInEditor(editor);
+      },
+    });
+    this.addCommand({
+      id: 'upload-local-attachments-vault',
+      name: '上传整个仓库的本地附件到云端',
+      callback: () => {
+        this.uploadLocalAttachmentsInVault();
+      },
+    });
+
     // 私有桶（预签名链接）会过期，提供一个命令一次性续期当前笔记里的链接
     this.addCommand({
       id: 'refresh-presigned-links',
@@ -942,6 +981,15 @@ class MultimediaAutoUploadPlugin extends Plugin {
       name: '清理云端未被引用的对象（死链）',
       callback: () => {
         this.cleanupOrphanObjects();
+      },
+    });
+
+    // 全仓库：把已过期或 24 小时内过期的签名链接批量重签
+    this.addCommand({
+      id: 'refresh-expiring-links-vault',
+      name: '刷新整个仓库即将过期的链接',
+      callback: () => {
+        this.refreshExpiringLinksInVault();
       },
     });
   }
@@ -1080,6 +1128,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
    */
   async handleFiles(editor, files, sourcePath) {
     const usedNames = new Set();
+    this._uploadCancelRequested = false;
 
     // ---- 步骤 1：同步插入占位符（这一步必须在任何 await 之前完成）----
     const tasks = files.map((file, index) => {
@@ -1099,14 +1148,41 @@ class MultimediaAutoUploadPlugin extends Plugin {
     // 第二个参数 0：不自动消失，上传结束后手动 hide
     const notice = new Notice(total === 1 ? '正在上传…' : '正在上传 1/' + total + '…', 0);
 
+    // 取消按钮（notice.noticeEl 是可点击的通知容器）
+    try {
+      const btn = notice.noticeEl.createEl('button', { text: '取消' });
+      btn.style.marginLeft = '8px';
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this._uploadCancelRequested = true;
+        if (ACTIVE_XHR) {
+          try {
+            ACTIVE_XHR.abort();
+          } catch (err) {}
+        }
+      });
+    } catch (e) {
+      // 老版本没有 noticeEl 时忽略
+    }
+
+    this.statusStart(total);
+    let cancelled = false;
+
     try {
       for (let i = 0; i < total; i++) {
+        if (this._uploadCancelRequested) {
+          cancelled = true;
+          break;
+        }
+
         const task = tasks[i];
-        notice.setMessage('正在上传 (' + (i + 1) + '/' + total + ')：' + task.name);
+        const prefixText = '正在上传 (' + (i + 1) + '/' + total + ')：' + task.name;
+        notice.setMessage(prefixText);
+        this.statusProgress(i, total, 0);
 
         let url = null;
         let lastError = null;
-        const prefixText = '正在上传 (' + (i + 1) + '/' + total + ')：' + task.name;
 
         // 进度回调：XHR 会高频触发，做一点节流，避免 Notice 刷新太频繁
         let lastPct = -1;
@@ -1115,15 +1191,35 @@ class MultimediaAutoUploadPlugin extends Plugin {
           if (pct === lastPct) return;
           lastPct = pct;
           notice.setMessage(prefixText + '　' + pct + '%');
+          this.statusProgress(i, total, ratio * 100);
         };
 
-        // 按当前 provider 上传（PicList / S3 / 阿里云 OSS）
         try {
-          url = await this.uploadFile(task.file, task.name, onProgress);
+          // 图片预处理（压缩 / 转 WebP / 去 EXIF；全关时原样返回）
+          let sendFile = task.file;
+          let sendName = task.name;
+          try {
+            const prepared = await this.prepareImage(task.file, task.name);
+            sendFile = prepared.file;
+            sendName = prepared.name;
+          } catch (prepErr) {
+            console.error('[multimedia-auto-upload] 图片预处理失败，按原图上传：', prepErr);
+          }
+
+          if (this._uploadCancelRequested) {
+            cancelled = true;
+            this.replaceFirst(editor, task.placeholder, '');
+            break;
+          }
+
+          // 按当前 provider 上传（PicList / S3 / 阿里云 OSS）
+          url = await this.uploadFile(sendFile, sendName, onProgress);
         } catch (err) {
           lastError = err;
-          // 只有 PicList 模式才有「让 PicList 直接读本地路径」的兜底
-          if (this.settings.provider === 'piclist') {
+          if (err && err.__cancelled) {
+            cancelled = true;
+          } else if (this.settings.provider === 'piclist') {
+            // 只有 PicList 模式才有「让 PicList 直接读本地路径」的兜底
             const localPath = getLocalPathOfFile(task.file);
             if (localPath) {
               try {
@@ -1134,6 +1230,11 @@ class MultimediaAutoUploadPlugin extends Plugin {
               }
             }
           }
+        }
+
+        if (cancelled) {
+          this.replaceFirst(editor, task.placeholder, '');
+          break;
         }
 
         if (url) {
@@ -1151,7 +1252,379 @@ class MultimediaAutoUploadPlugin extends Plugin {
       }
     } finally {
       notice.hide();
+      this.statusEnd();
+      if (cancelled || this._uploadCancelRequested) {
+        // 取消后清理尚未处理的占位符
+        for (let i = 0; i < tasks.length; i++) {
+          if (editor.getValue().indexOf(tasks[i].placeholder) !== -1) {
+            this.replaceFirst(editor, tasks[i].placeholder, '');
+          }
+        }
+        new Notice('已取消上传');
+      }
+      this._uploadCancelRequested = false;
     }
+  }
+
+  /* ------------------------- 状态栏 / 图片预处理 / 备份原图 ------------------------- */
+
+  statusStart(total) {
+    this._uploadState = { index: 0, total: total, pct: 0 };
+    this.renderStatus();
+  }
+
+  statusProgress(index, total, pct) {
+    this._uploadState = { index: index, total: total, pct: pct };
+    this.renderStatus();
+  }
+
+  statusEnd() {
+    this._uploadState = null;
+    this.renderStatus();
+  }
+
+  renderStatus() {
+    const el = this._statusBarEl;
+    if (!el) return;
+    const st = this._uploadState;
+    if (!st) {
+      el.setText('');
+      el.style.display = 'none';
+      return;
+    }
+    el.style.display = '';
+    el.setText('⬆ ' + (st.index + 1) + '/' + st.total + ' · ' + Math.round(st.pct) + '%');
+  }
+
+  /**
+   * 上传前图片预处理（仅 OSS 模式）：
+   *  - compressImages: 压缩为 JPEG/WebP（按 imageQuality 质量）
+   *  - convertWebp: 转成 WebP（扩展名一起改）
+   *  - maxImageWidth: 超过时等比缩小
+   *  - stripExif: 重新编码（canvas 导出会丢掉 EXIF/GPS）
+   * 三者都关时原样返回。GIF / SVG 不处理（避免破坏动画）。
+   */
+  async prepareImage(file, name) {
+    if (this.settings.provider !== 'oss') return { file: file, name: name };
+    const cfg = this.settings.oss;
+    const ext = getExtension(name);
+    if (['png', 'jpg', 'jpeg', 'webp', 'bmp'].indexOf(ext) === -1) return { file: file, name: name };
+
+    const compress = !!cfg.compressImages;
+    const webp = !!cfg.convertWebp;
+    const strip = !!cfg.stripExif;
+    const maxW = Number(cfg.maxImageWidth) || 0;
+    if (!compress && !webp && !strip && !maxW) return { file: file, name: name };
+
+    try {
+      const bitmap = await createImageBitmap(file);
+      let w = bitmap.width;
+      let h = bitmap.height;
+      if (maxW > 0 && w > maxW) {
+        h = Math.round((h * maxW) / w);
+        w = maxW;
+      }
+
+      let mime;
+      if (webp) mime = 'image/webp';
+      else if (ext === 'png') mime = 'image/png';
+      else mime = 'image/jpeg';
+
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (mime === 'image/jpeg') {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+      }
+      ctx.drawImage(bitmap, 0, 0, w, h);
+
+      const q = Math.min(1, Math.max(0.1, (Number(cfg.imageQuality) || 82) / 100));
+      const blob = await new Promise((resolve) =>
+        canvas.toBlob(resolve, mime, mime === 'image/png' ? undefined : q)
+      );
+      if (!blob) return { file: file, name: name };
+
+      const newExt = mime === 'image/webp' ? 'webp' : mime === 'image/jpeg' ? 'jpg' : 'png';
+      const newName = name.replace(/\.[^.]+$/, '.' + newExt);
+      return { file: blob, name: newName };
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 图片预处理失败，按原图上传：', err);
+      return { file: file, name: name };
+    }
+  }
+
+  /**
+   * 覆盖前把当前云端原图另存到 _originals/<key>（开关 backupOriginal，默认开）。
+   * 同 key 会覆盖上一次的备份，始终保留「最近一次修改前」的版本。
+   * 返回是否成功（关闭或失败返回 false）。
+   */
+  async backupOriginal(key, buffer) {
+    if (this.settings.provider !== 'oss') return false;
+    if (this.settings.oss.backupOriginal === false) return false;
+    if (!buffer) return false;
+    try {
+      const cleanKey = String(key || '').replace(/^\/+/, '');
+      if (!cleanKey) return false;
+      const backupKey = '_originals/' + cleanKey;
+      const type = this.mimeForKey(cleanKey) || 'application/octet-stream';
+      await ossPut(this.settings.oss, buffer, backupKey, type);
+      return true;
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 备份原图失败：', err);
+      return false;
+    }
+  }
+
+  /** 从云端取当前原图并备份（旋转/裁剪覆盖前调用） */
+  async backupRemoteOriginal(key) {
+    if (this.settings.provider !== 'oss') return false;
+    if (this.settings.oss.backupOriginal === false) return false;
+    try {
+      const cfg = this.settings.oss;
+      const url = await ossPresign(cfg, key);
+      const res = await requestUrl({ url: url, method: 'GET', throw: false });
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error('HTTP ' + res.status);
+      }
+      return await this.backupOriginal(key, res.arrayBuffer);
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 读取原图备份失败：', key, err);
+      return false;
+    }
+  }
+
+  /* ------------------------- 本地附件一键上云 ------------------------- */
+
+  /** 找出文本里指向本地媒体附件的嵌入（![[...]] 与 ![](...)），解析成 TFile（按 index 降序） */
+  findLocalAttachments(text, sourcePath) {
+    const out = [];
+    let m;
+
+    const wik = /!\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]/g;
+    while ((m = wik.exec(text)) !== null) {
+      const target = m[1].trim();
+      if (/^[a-z][a-z0-9+.-]*:/i.test(target)) continue;
+      out.push({ raw: m[0], index: m.index, target: target, alt: '', type: 'wiki' });
+    }
+
+    const md = /!\[([^\]]*)\]\(([^)\n]+)\)/g;
+    while ((m = md.exec(text)) !== null) {
+      let target = m[2].trim();
+      if (target.startsWith('<') && target.endsWith('>')) {
+        target = target.slice(1, -1);
+      } else {
+        target = target.replace(/\s+["'][^"']*["']$/, '');
+      }
+      if (/^(https?:|data:|app:|obsidian:|#)/i.test(target)) continue;
+      out.push({ raw: m[0], index: m.index, target: target, alt: m[1], type: 'md' });
+    }
+
+    out.sort((a, b) => b.index - a.index);
+
+    const resolved = [];
+    for (let i = 0; i < out.length; i++) {
+      const item = out[i];
+      let target = item.target;
+      try {
+        target = decodeURIComponent(target);
+      } catch (e) {}
+      target = target.split('#')[0];
+      if (!target) continue;
+      let file = this.app.metadataCache.getFirstLinkpathDest(target, sourcePath || '');
+      if (!file || !(file instanceof TFile)) {
+        // 兜底：按标准 Markdown 相对路径（./ ../）直接解析
+        try {
+          const dir = (sourcePath || '').split('/').slice(0, -1).join('/');
+          const candidate = normalizePath(
+            target.startsWith('/') ? target.slice(1) : dir ? dir + '/' + target : target
+          );
+          file = this.app.vault.getAbstractFileByPath(candidate);
+        } catch (e) {
+          file = null;
+        }
+      }
+      if (!file || !(file instanceof TFile)) continue;
+      const kind = getMediaKind({ name: file.name, type: '' });
+      if (!kind) continue;
+      resolved.push({ raw: item.raw, index: item.index, file: file, kind: kind, alt: item.alt });
+    }
+    return resolved;
+  }
+
+  /** 把一个本地 TFile 上传到 OSS，返回云端 URL */
+  async uploadLocalFileToOss(file) {
+    const buf = await this.app.vault.readBinary(file);
+    const type = this.mimeForKey(file.name) || 'application/octet-stream';
+    const fileLike = new File([buf], file.name, { type: type });
+    const genName = makeFileName(fileLike, 0);
+    // 同样应用上传前图片预处理（压缩 / WebP / 去 EXIF）
+    let sendFile = fileLike;
+    let sendName = genName;
+    try {
+      const prepared = await this.prepareImage(fileLike, genName);
+      sendFile = prepared.file;
+      sendName = prepared.name;
+    } catch (prepErr) {
+      console.error('[multimedia-auto-upload] 图片预处理失败，按原图上传：', prepErr);
+    }
+    return await uploadToOss(this.settings.oss, sendFile, sendName, null);
+  }
+
+  /** 当前笔记：把本地媒体附件上传并替换链接 */
+  async uploadLocalAttachmentsInEditor(editor) {
+    if (this.settings.provider !== 'oss') {
+      new Notice('仅 OSS 上传方式可用');
+      return;
+    }
+    const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const file = view && view.file ? view.file : null;
+    const sourcePath = file ? file.path : '';
+    const text = editor.getValue();
+    const items = this.findLocalAttachments(text, sourcePath);
+    if (!items.length) {
+      new Notice('当前笔记里没有本地媒体附件');
+      return;
+    }
+
+    new ConfirmModal(
+      this.app,
+      '上传本地附件',
+      ['将上传 ' + items.length + ' 处本地附件到 OSS 并替换链接。', '原文件保留在本地，不会删除。'],
+      async () => {
+        const notice = new Notice('上传本地附件…', 0);
+        const urlByPath = new Map();
+        let current = text;
+        let done = 0;
+        let fail = 0;
+        try {
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            notice.setMessage('上传本地附件 (' + (i + 1) + '/' + items.length + ')：' + it.file.name);
+            try {
+              let url = urlByPath.get(it.file.path);
+              if (!url) {
+                url = await this.uploadLocalFileToOss(it.file);
+                urlByPath.set(it.file.path, url);
+              }
+              current = current.slice(0, it.index) + buildMarkup(it.kind, url, it.alt) + current.slice(it.index + it.raw.length);
+              done += 1;
+            } catch (err) {
+              fail += 1;
+              console.error('[multimedia-auto-upload] 本地附件上传失败：', it.file.path, err);
+            }
+          }
+        } finally {
+          notice.hide();
+        }
+        if (done > 0) {
+          try {
+            if (file) {
+              await this.app.vault.process(file, () => current);
+            } else {
+              editor.setValue(current);
+            }
+          } catch (err) {
+            console.error('[multimedia-auto-upload] 写回笔记失败：', err);
+            new Notice('写回笔记失败：' + ((err && err.message) || err));
+            return;
+          }
+        }
+        new Notice('本地附件上传完成：成功 ' + done + ' 处' + (fail ? '，失败 ' + fail + ' 处' : ''));
+      },
+      '开始上传'
+    ).open();
+  }
+
+  /** 整个仓库：先扫描统计，确认后上传并替换 */
+  async uploadLocalAttachmentsInVault() {
+    if (this.settings.provider !== 'oss') {
+      new Notice('仅 OSS 上传方式可用');
+      return;
+    }
+
+    const files = this.app.vault.getMarkdownFiles();
+    const scan = new Notice('正在扫描本地附件…', 0);
+    const matched = [];
+    let total = 0;
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const text = await this.app.vault.cachedRead(files[i]);
+        const items = this.findLocalAttachments(text, files[i].path);
+        if (items.length) {
+          matched.push(files[i]);
+          total += items.length;
+        }
+        if (i % 20 === 0) scan.setMessage('正在扫描 ' + i + '/' + files.length + '…');
+      }
+    } finally {
+      scan.hide();
+    }
+
+    if (!matched.length) {
+      new Notice('没有找到本地媒体附件');
+      return;
+    }
+
+    new ConfirmModal(
+      this.app,
+      '上传整个仓库的本地附件',
+      [
+        '将在 ' + matched.length + ' 篇笔记里上传 ' + total + ' 处本地附件到 OSS 并替换链接。',
+        '同一个本地文件只会上传一次；原文件保留在本地。',
+        '会直接修改笔记内容，建议先备份仓库。',
+      ],
+      () => this.runVaultLocalUpload(matched),
+      '开始上传'
+    ).open();
+  }
+
+  async runVaultLocalUpload(files) {
+    const notice = new Notice('上传本地附件…', 0);
+    const urlByPath = new Map();
+    let changedFiles = 0;
+    let done = 0;
+    let fail = 0;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        notice.setMessage('处理 (' + (i + 1) + '/' + files.length + ')：' + file.name);
+        try {
+          const text = await this.app.vault.read(file);
+          const items = this.findLocalAttachments(text, file.path);
+          if (!items.length) continue;
+          let current = text;
+          for (let j = 0; j < items.length; j++) {
+            const it = items[j];
+            try {
+              let url = urlByPath.get(it.file.path);
+              if (!url) {
+                url = await this.uploadLocalFileToOss(it.file);
+                urlByPath.set(it.file.path, url);
+              }
+              current = current.slice(0, it.index) + buildMarkup(it.kind, url, it.alt) + current.slice(it.index + it.raw.length);
+              done += 1;
+            } catch (err) {
+              fail += 1;
+              console.error('[multimedia-auto-upload] 本地附件上传失败：', it.file.path, err);
+            }
+          }
+          if (current !== text) {
+            await this.app.vault.process(file, () => current);
+            changedFiles += 1;
+          }
+        } catch (err) {
+          fail += 1;
+          console.error('[multimedia-auto-upload] 处理失败：', file.path, err);
+        }
+      }
+    } finally {
+      notice.hide();
+    }
+
+    new Notice('完成：' + changedFiles + ' 篇笔记，' + done + ' 处附件' + (fail ? '，失败 ' + fail + ' 处' : ''));
   }
 
   /**
@@ -1437,6 +1910,18 @@ class MultimediaAutoUploadPlugin extends Plugin {
     if (hit && hit.exp - now > 3600) return hit.url;
 
     const url = await ossPresign(this.settings.oss, key);
+    this.cacheSignedUrl(key, url);
+    return url;
+  }
+
+  /** 不管缓存，强制重新签发一个地址并更新缓存（批量刷新链接时用） */
+  async resignUrlFor(key) {
+    const url = await ossPresign(this.settings.oss, key);
+    this.cacheSignedUrl(key, url);
+    return url;
+  }
+
+  cacheSignedUrl(key, url) {
     if (!this._signCache) this._signCache = new Map();
     this._signCache.set(key, { url: url, exp: parseExpires(url) });
 
@@ -1444,7 +1929,6 @@ class MultimediaAutoUploadPlugin extends Plugin {
       const oldest = this._signCache.keys().next().value;
       this._signCache.delete(oldest);
     }
-    return url;
   }
 
   /** C：把渲染出来的 img/video/audio 的 src 换成现签的地址 */
@@ -1523,39 +2007,67 @@ class MultimediaAutoUploadPlugin extends Plugin {
       .catch((err) => console.error('[multimedia-auto-upload] 自动换签失败：', err));
   }
 
-  /** B：把编辑器里「已过期或 1 小时内过期」的链接重签并写回，返回修改条数 */
-  async refreshLinksInEditor(editor) {
-    if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') return 0;
-
-    const text = editor.getValue();
+  /**
+   * 找出文本里「已过期或 withinMs 内即将过期」的 OSS 签名链接（去重）。
+   * 只认我们 endpoint 域名下、带 OSSAccessKeyId 的 V1 签名链接。
+   */
+  findExpiringLinks(text, withinMs) {
+    const windowMs = typeof withinMs === 'number' ? withinMs : 3600 * 1000;
     const re = /https?:\/\/[^\s)"'<>\]]+/g;
+    const seen = new Set();
     const jobs = [];
     let match;
 
     while ((match = re.exec(text)) !== null) {
       const url = match[0];
+      if (url.indexOf('OSSAccessKeyId=') === -1) continue; // 只处理 OSS 签名链接
       const key = this.ourKeyFromUrl(url);
       if (!key) continue;
-      const exp = parseExpires(url);
-      if (exp && exp * 1000 - Date.now() > 3600 * 1000) continue; // 还早，跳过
-      jobs.push({ start: match.index, end: match.index + url.length, key: key });
-    }
 
+      const exp = parseExpires(url);
+      if (exp && exp * 1000 - Date.now() > windowMs) continue; // 还早，跳过
+      if (seen.has(url)) continue;
+      seen.add(url);
+      jobs.push({ url: url, key: key });
+    }
+    return jobs;
+  }
+
+  /**
+   * 把单个文件里即将过期/已过期的签名链接重签并写回（返回修改条数）。
+   * 用 vault.process 从文件层改写，不动编辑器光标/选区。
+   */
+  async refreshLinksInFile(file, withinMs) {
+    if (this.settings.provider !== 'oss') return 0;
+    if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') return 0;
+
+    const text = await this.app.vault.cachedRead(file);
+    const jobs = this.findExpiringLinks(text, withinMs);
     if (!jobs.length) return 0;
 
     for (let i = 0; i < jobs.length; i++) {
-      jobs[i].fresh = await this.signedUrlFor(jobs[i].key);
+      jobs[i].fresh = await this.resignUrlFor(jobs[i].key);
     }
 
-    // 从后往前替换，保证前面的偏移量不乱
-    for (let i = jobs.length - 1; i >= 0; i--) {
-      const job = jobs[i];
-      editor.replaceRange(job.fresh, editor.offsetToPos(job.start), editor.offsetToPos(job.end));
-    }
-    return jobs.length;
+    let changed = 0;
+    await this.app.vault.process(file, (data) => {
+      let out = data;
+      for (let i = 0; i < jobs.length; i++) {
+        const job = jobs[i];
+        if (!job.fresh || job.fresh === job.url || out.indexOf(job.url) === -1) continue;
+        const parts = out.split(job.url);
+        changed += parts.length - 1;
+        out = parts.join(job.fresh);
+      }
+      return out;
+    });
+    return changed;
   }
 
-  /** B：只处理当前打开着的 Markdown 笔记 */
+  /**
+   * B：只处理当前打开着的 Markdown 笔记，且跳过正在聚焦的编辑器
+   * （有光标/选区的那个可能正在输入，留给下次或渲染时签名兜底）。
+   */
   async refreshOpenNotes() {
     if (this.settings.provider !== 'oss') return;
     if (this.settings.oss.autoRefresh === false) return;
@@ -1563,16 +2075,110 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
     const leaves = this.app.workspace.getLeavesOfType('markdown');
     let total = 0;
+
     for (let i = 0; i < leaves.length; i++) {
       const view = leaves[i].view;
-      if (!view || !view.editor) continue;
+      if (!view || !view.file) continue;
+
+      // 跳过聚焦中的编辑器
+      let focused = false;
       try {
-        total += await this.refreshLinksInEditor(view.editor);
+        if (view.editor && typeof view.editor.hasFocus === 'function') {
+          focused = view.editor.hasFocus();
+        } else if (view.containerEl && document.activeElement) {
+          focused = view.containerEl.contains(document.activeElement);
+        }
+      } catch (e) {
+        focused = false;
+      }
+      if (focused) continue;
+
+      try {
+        total += await this.refreshLinksInFile(view.file);
       } catch (err) {
         console.error('[multimedia-auto-upload] 自动续期失败：', err);
       }
     }
     if (total > 0) console.info('[multimedia-auto-upload] 已自动续期 ' + total + ' 条链接');
+  }
+
+  /** 全仓库刷新：扫描所有 md，把已过期或 24 小时内过期的链接重签，确认后执行 */
+  async refreshExpiringLinksInVault() {
+    if (this.settings.provider !== 'oss') {
+      new Notice('仅 OSS 上传方式可用');
+      return;
+    }
+    if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') {
+      new Notice('当前不是私有（签名）模式');
+      return;
+    }
+
+    const WINDOW = 24 * 3600 * 1000; // 已过期或 24 小时内过期
+    const files = this.app.vault.getMarkdownFiles();
+    const scan = new Notice('正在扫描仓库里的链接…', 0);
+    const matched = [];
+    let linkCount = 0;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const text = await this.app.vault.cachedRead(files[i]);
+        const jobs = this.findExpiringLinks(text, WINDOW);
+        if (jobs.length) {
+          matched.push(files[i]);
+          linkCount += jobs.length;
+        }
+        if (i % 20 === 0) scan.setMessage('正在扫描 ' + i + '/' + files.length + '…');
+      }
+    } finally {
+      scan.hide();
+    }
+
+    if (!matched.length) {
+      new Notice('没有已过期或 24 小时内过期的链接');
+      return;
+    }
+
+    new ConfirmModal(
+      this.app,
+      '刷新即将过期的链接',
+      [
+        '将在 ' + matched.length + ' 个文件里重新签发 ' + linkCount + ' 条链接（已过期或 24 小时内过期）。',
+        '只替换签名地址，不改图片/音视频内容。',
+        '建议先备份仓库。',
+      ],
+      () => this.runVaultRefresh(matched, WINDOW),
+      '开始刷新'
+    ).open();
+  }
+
+  async runVaultRefresh(files, windowMs) {
+    const notice = new Notice('正在刷新…', 0);
+    let changedFiles = 0;
+    let changedLinks = 0;
+    let failed = 0;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        notice.setMessage('刷新中 (' + (i + 1) + '/' + files.length + ')：' + file.name);
+        try {
+          const n = await this.refreshLinksInFile(file, windowMs);
+          if (n > 0) {
+            changedFiles += 1;
+            changedLinks += n;
+          }
+        } catch (err) {
+          failed += 1;
+          console.error('[multimedia-auto-upload] 刷新失败：', file.path, err);
+        }
+      }
+    } finally {
+      notice.hide();
+    }
+
+    new Notice(
+      '完成：' + changedFiles + ' 个文件，' + changedLinks + ' 条链接' + (failed ? '，失败 ' + failed + ' 个' : '')
+    );
   }
 
   /* ------------------------- 图片右键菜单 / 编辑 ------------------------- */
@@ -1738,13 +2344,18 @@ class MultimediaAutoUploadPlugin extends Plugin {
       src: src,
       onSave: async (blob) => {
         const cfg = this.settings.oss;
+        // 覆盖前先备份当前云端原图到 _originals/<key>（失败不阻止保存）
+        if (cfg.backupOriginal !== false) {
+          const backed = await this.backupRemoteOriginal(key);
+          if (!backed) new Notice('原图备份失败，继续覆盖云端图片');
+        }
         await ossPut(cfg, await blob.arrayBuffer(), key, blob.type || 'image/jpeg');
 
         // 覆盖后旧缓存作废，重新签名（URL 变化也能绕过浏览器缓存）
         this._signCache.delete(key);
         const fresh = await this.signedUrlFor(key);
         await this.replaceImageUrlInEditor(key, fresh);
-        new Notice('已保存并覆盖云端图片');
+        new Notice(cfg.backupOriginal !== false ? '已保存并覆盖云端图片（原图已备份到 _originals/）' : '已保存并覆盖云端图片');
       },
     }).open();
   }
@@ -2091,7 +2702,12 @@ class MultimediaAutoUploadPlugin extends Plugin {
       new Notice('当前笔记里没有 OSS 图片');
       return;
     }
-    new BatchRotateModal(this.app, keys.length, (deg) => this.runBatchRotate(deg)).open();
+    new BatchRotateModal(
+      this.app,
+      keys.length,
+      (deg) => this.runBatchRotate(deg),
+      this.settings.oss.backupOriginal !== false
+    ).open();
   }
 
   async runBatchRotate(deg) {
@@ -2114,11 +2730,16 @@ class MultimediaAutoUploadPlugin extends Plugin {
           const srcUrl = await ossPresign(cfg, key);
           const res = await requestUrl({ url: srcUrl, method: 'GET' });
           const type = /\.png$/i.test(key) ? 'image/png' : 'image/jpeg';
-          const blob = new Blob([new Uint8Array(res.arrayBuffer)], { type: type });
+          const origBuffer = res.arrayBuffer;
+          const blob = new Blob([new Uint8Array(origBuffer)], { type: type });
 
           const rotated = await rotateBlob(blob, deg);
           if (!rotated) throw new Error('旋转导出失败');
 
+          // 覆盖前把当前云端原图备份到 _originals/<key>
+          if (cfg.backupOriginal !== false) {
+            await this.backupOriginal(key, origBuffer);
+          }
           await ossPut(cfg, await rotated.arrayBuffer(), key, rotated.type || type);
 
           if (this._signCache) this._signCache.delete(key);
@@ -2168,7 +2789,8 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
       const objects = await ossListAll(this.settings.oss);
       totalObjects = objects.length;
-      orphans = objects.filter((o) => !linked.has(o.key));
+      // _originals/ 是覆盖前备份，不参与死链清理
+      orphans = objects.filter((o) => !linked.has(o.key) && !/^_originals\//.test(o.key));
     } catch (err) {
       console.error('[multimedia-auto-upload] 扫描失败：', err);
       new Notice('扫描失败：' + ((err && err.message) || err));
@@ -2356,7 +2978,7 @@ class MultimediaSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
           .setName('自动续期（打开的笔记）')
-          .setDesc('启动时和每 6 小时，把已打开笔记里快过期的链接重签并写回。只处理打开的笔记，不会扫全仓库。')
+          .setDesc('每 30 分钟把已打开且未在编辑中的笔记里即将过期的链接重签并写回（文件层改写，不移动光标）。可用命令「刷新整个仓库即将过期的链接」手动扫全仓库。')
           .addToggle((tg) =>
             tg.setValue(cfg.autoRefresh !== false).onChange(async (value) => {
               cfg.autoRefresh = value;
@@ -2392,6 +3014,79 @@ class MultimediaSettingTab extends PluginSettingTab {
       }
 
       addOssText('legacyBaseUrl', '旧图床前缀（可选）', '用于「替换旧图床链接」命令，例如 https://old-cdn.example.com', 'https://old.example.com');
+
+      // ---- 覆盖前备份原图 ----
+      new Setting(containerEl)
+        .setName('覆盖前备份原图')
+        .setDesc('旋转、裁剪、批量旋转覆盖云端图片前，把当前原图另存到 _originals/<key>。推荐开启。')
+        .addToggle((tg) =>
+          tg.setValue(cfg.backupOriginal !== false).onChange(async (value) => {
+            cfg.backupOriginal = value;
+            await this.plugin.saveSettings();
+          })
+        );
+
+      // ---- 上传前图片预处理（压缩 / WebP / 去 EXIF）----
+      new Setting(containerEl)
+        .setName('上传前压缩图片')
+        .setDesc('按质量压缩 JPG/WebP（PNG 不转格式时仅缩放/去 EXIF；GIF、SVG 不处理）。仅 OSS 模式生效，也作用于「本地附件上传」。')
+        .addToggle((tg) =>
+          tg.setValue(!!cfg.compressImages).onChange(async (value) => {
+            cfg.compressImages = value;
+            await this.plugin.saveSettings();
+            this.display();
+          })
+        );
+
+      new Setting(containerEl)
+        .setName('图片质量（1-100）')
+        .setDesc('压缩或转 WebP 时使用，默认 82。')
+        .addText((text) =>
+          text
+            .setPlaceholder('82')
+            .setValue(String(cfg.imageQuality || 82))
+            .onChange(async (value) => {
+              const q = parseInt(value, 10);
+              cfg.imageQuality = isNaN(q) ? 82 : Math.min(100, Math.max(1, q));
+              await this.plugin.saveSettings();
+            })
+        );
+
+      new Setting(containerEl)
+        .setName('最大宽度（px，0 = 不限制）')
+        .setDesc('超过时等比缩小；和压缩/转 WebP 一起生效。')
+        .addText((text) =>
+          text
+            .setPlaceholder('0')
+            .setValue(String(cfg.maxImageWidth || 0))
+            .onChange(async (value) => {
+              const w = parseInt(value, 10);
+              cfg.maxImageWidth = isNaN(w) ? 0 : Math.max(0, w);
+              await this.plugin.saveSettings();
+            })
+        );
+
+      new Setting(containerEl)
+        .setName('上传前转成 WebP')
+        .setDesc('体积更小（扩展名会一起改为 .webp）；带动画的内容不要开启。')
+        .addToggle((tg) =>
+          tg.setValue(!!cfg.convertWebp).onChange(async (value) => {
+            cfg.convertWebp = value;
+            await this.plugin.saveSettings();
+            this.display();
+          })
+        );
+
+      new Setting(containerEl)
+        .setName('上传前去 EXIF（含 GPS）')
+        .setDesc('重新编码图片以移除 EXIF 等元数据（PNG/JPG/WebP/BMP；GIF、SVG 不处理）。')
+        .addToggle((tg) =>
+          tg.setValue(!!cfg.stripExif).onChange(async (value) => {
+            cfg.stripExif = value;
+            await this.plugin.saveSettings();
+            this.display();
+          })
+        );
     } else if (isS3) {
       const cfg = s.s3;
 
@@ -2590,11 +3285,12 @@ class MultimediaSettingTab extends PluginSettingTab {
  * ========================================================================== */
 
 class ConfirmModal extends Modal {
-  constructor(app, title, lines, onConfirm) {
+  constructor(app, title, lines, onConfirm, confirmText) {
     super(app);
     this.titleText = title;
     this.lines = lines || [];
     this.onConfirm = onConfirm;
+    this.confirmText = confirmText || '开始替换';
   }
 
   onOpen() {
@@ -2606,7 +3302,7 @@ class ConfirmModal extends Modal {
       .addButton((btn) => btn.setButtonText('取消').onClick(() => this.close()))
       .addButton((btn) =>
         btn
-          .setButtonText('开始替换')
+          .setButtonText(this.confirmText)
           .setCta()
           .onClick(() => {
             this.close();
@@ -3117,17 +3813,22 @@ class RemoveImageModal extends Modal {
 }
 
 class BatchRotateModal extends Modal {
-  constructor(app, count, onPick) {
+  constructor(app, count, onPick, backupEnabled) {
     super(app);
     this.count = count;
     this.onPick = onPick;
+    this.backupEnabled = backupEnabled !== false;
   }
 
   onOpen() {
     const { contentEl } = this;
     contentEl.createEl('h3', { text: '批量旋转当前笔记的图片' });
     contentEl.createEl('p', {
-      text: '将旋转这篇笔记里的 ' + this.count + ' 张 OSS 图片，并覆盖云端对象（不可恢复）。',
+      text:
+        '将旋转这篇笔记里的 ' + this.count + ' 张 OSS 图片，并覆盖云端对象。' +
+        (this.backupEnabled
+          ? '覆盖前会把原图另存到 _originals/ 备份。'
+          : '当前未开启「覆盖前备份原图」，覆盖后不可恢复。'),
     });
 
     new Setting(contentEl)
@@ -3176,31 +3877,81 @@ class OrphanModal extends Modal {
         ' 个没有被任何 Markdown 笔记引用，合计 ' + (totalSize / 1024).toFixed(1) + ' KB。',
     });
     contentEl.createEl('p', {
-      text: '只扫描了笔记里的 OSS 链接；如果这些对象还在别处使用（网页、其他工具），请不要删除。',
+      text: '只扫描了笔记里的 OSS 链接；_originals/ 备份目录已排除。取消勾选你不确定的对象，只删除选中的。',
     });
 
-    const listEl = contentEl.createEl('pre');
-    listEl.style.maxHeight = '220px';
+    const listEl = contentEl.createDiv();
+    listEl.style.maxHeight = '240px';
     listEl.style.overflow = 'auto';
     listEl.style.fontSize = '12px';
-    listEl.setText(
-      this.orphans
-        .slice(0, 100)
-        .map((o) => o.key + '  (' + o.size + ' B)')
-        .join('\n') + (this.orphans.length > 100 ? '\n… 还有 ' + (this.orphans.length - 100) + ' 个' : '')
-    );
+    listEl.style.border = '1px solid var(--background-modifier-border)';
+    listEl.style.borderRadius = '6px';
+    listEl.style.padding = '6px 10px';
+    listEl.style.marginBottom = '10px';
+
+    const selected = new Set(this.orphans.map((o) => o.key));
+    const boxes = [];
+    let deleteBtn = null;
+    let selectBtn = null;
+
+    const updateDeleteBtn = () => {
+      if (!deleteBtn) return;
+      const n = selected.size;
+      deleteBtn.setButtonText(n ? '删除选中的 ' + n + ' 个对象' : '未选中任何对象');
+      deleteBtn.setDisabled(n === 0);
+      if (selectBtn) selectBtn.setButtonText(selected.size === this.orphans.length ? '全不选' : '全选');
+    };
+
+    for (const o of this.orphans) {
+      const row = listEl.createEl('label');
+      row.style.display = 'flex';
+      row.style.alignItems = 'center';
+      row.style.gap = '8px';
+      row.style.padding = '3px 0';
+      row.style.cursor = 'pointer';
+
+      const cb = row.createEl('input');
+      cb.type = 'checkbox';
+      cb.checked = true;
+      cb.addEventListener('change', () => {
+        if (cb.checked) selected.add(o.key);
+        else selected.delete(o.key);
+        updateDeleteBtn();
+      });
+      boxes.push(cb);
+
+      const name = row.createEl('span');
+      name.style.flex = '1';
+      name.style.wordBreak = 'break-all';
+      name.setText(o.key);
+      const size = row.createEl('span');
+      size.style.color = 'var(--text-muted)';
+      size.setText((o.size / 1024).toFixed(1) + ' KB');
+    }
 
     new Setting(contentEl)
+      .addButton((b) => {
+        selectBtn = b;
+        b.setButtonText('全不选').onClick(() => {
+          const allOn = selected.size === this.orphans.length;
+          selected.clear();
+          if (!allOn) this.orphans.forEach((o) => selected.add(o.key));
+          boxes.forEach((cb) => (cb.checked = !allOn));
+          updateDeleteBtn();
+        });
+      })
       .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
-      .addButton((b) =>
-        b
-          .setButtonText('删除这 ' + this.orphans.length + ' 个对象')
+      .addButton((b) => {
+        deleteBtn = b;
+        b.setButtonText('删除选中的 ' + this.orphans.length + ' 个对象')
           .setWarning()
           .onClick(() => {
+            const picked = this.orphans.filter((o) => selected.has(o.key));
+            if (!picked.length) return;
             this.close();
-            this.onDelete(this.orphans);
-          })
-      );
+            this.onDelete(picked);
+          });
+      });
   }
 
   onClose() {

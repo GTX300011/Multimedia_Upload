@@ -36,11 +36,15 @@ Both plugins use different ids (`obsidian-image-auto-upload-plugin` vs `multimed
 - **Two upload paths.** Multipart first; if that fails and the file has a local path (files dropped from the file manager), PicList is asked to read the path directly with `{ "list": ["C:\\...\\a.mp4"] }`.
 - **Built-in S3 upload.** AWS S3, Cloudflare R2, MinIO and Backblaze B2 work without PicList: the plugin signs requests with AWS Signature V4 itself. Choose permanent links for public buckets, or presigned links for private ones.
 - **Built-in Alibaba Cloud OSS upload.** Native OSS signature V1, so links keep working on your custom domain and can stay valid for years.
-- **Real upload progress.** Files are sent with `XMLHttpRequest` so the notice shows a percentage; if the bucket has no CORS rule, it silently falls back to `requestUrl`.
+- **Real upload progress.** Files are sent with `XMLHttpRequest` so the notice and status bar show a percentage, with a Cancel button to abort the current upload; if the bucket has no CORS rule, it silently falls back to `requestUrl`.
+- **Upload existing local attachments.** Commands upload the local `![[file]]` / `![](...)` media embeds of the current note or the whole vault to OSS and replace them with cloud links (local files are kept).
 - **Unique object names.** Uploads are stored as `20261214-164649-image-a1b2.png`, so pasting the same screenshot twice never overwrites the earlier one.
 - **Right-click image menu.** Right-click an image stored in your OSS bucket to rotate it (90° / 180° / 270° or ±5° fine-tuning), drag a rectangle to crop it (mouse and touch), and overwrite the cloud object; the menu also has copy cloud link, copy image, reset size, and remove (optionally deleting the cloud object too).
 - **Right-click audio/video menu.** Copy cloud link, Save as… (download the file), Save to vault (store it under `media/` and insert `![[...]]`), or remove it (optionally deleting the cloud object).
-- **Batch rotate and orphan cleanup.** Commands to rotate every image in the current note, and to list bucket objects that no Markdown note references so they can be deleted.
+- **Backup before overwrite (OSS).** Before a rotate, crop or batch rotate overwrites a cloud image, the current original is saved to `_originals/<key>` in the bucket (toggle, on by default; orphan cleanup skips that folder).
+- **Pre-upload image processing (OSS).** Optional JPEG/WebP quality, maximum width, WebP conversion and EXIF/GPS stripping, applied to pasted/dropped files and to local attachment uploads.
+- **Batch rotate and orphan cleanup.** Commands to rotate every image in the current note, and to list bucket objects that no Markdown note references so you can tick and delete them.
+- **Vault-wide link refresh.** The command `刷新整个仓库即将过期的链接` re-signs every expired link or link expiring within 24 hours across the vault, replacing only the signed URLs.
 - **Graceful failure.** If PicList is not running or the upload fails, a notice is shown and the file is saved locally using Obsidian's *Default location for new attachments* setting, with a `![[path]]` embed — the same behaviour as Obsidian itself.
 - **Ctrl / Cmd + drop** skips the upload and saves the file locally.
 - **Mixed file types** (for example an image plus a PDF) are left to Obsidian entirely, so unsupported files are never swallowed.
@@ -77,7 +81,7 @@ Pick one upload backend in the settings.
 
 - Uses OSS signature V1, so links do **not** depend on the host: the same signed URL works on the default endpoint and on your custom domain.
 - Set the access URL to your custom domain (for example `https://cdn.example.com`), the bucket name, and a RAM AccessKey that can `PutObject`/`GetObject` on that bucket. Add `ListObjects` / `DeleteObject` if you want to clean up unreferenced objects or remove cloud objects from the right-click menu.
-- Private links are signed for **24 hours** by default. Two mechanisms keep them usable: the plugin **re-signs at render time** (so images/videos always display inside Obsidian) and a **background check every 30 minutes** refreshes links in the notes you have open. Both only compute a local HMAC — no network requests, no traffic. Public read works too if the bucket allows anonymous GET.
+- Private links are signed for **24 hours** by default. Two mechanisms keep them usable: the plugin **re-signs at render time** (so images/videos always display inside Obsidian) and a **background check every 30 minutes** re-signs links that expire within an hour in open notes, writing through the file layer with `vault.process` and skipping the note you are currently editing (so the cursor never jumps). You can also run `刷新整个仓库即将过期的链接` (refresh expiring links across the vault) or `重新签发私有链接（当前笔记）` manually. All signing steps only compute a local HMAC — no network requests, no traffic. Public read works too if the bucket allows anonymous GET.
 - Uploads show a real progress percentage via `XMLHttpRequest`; if CORS is not configured on the bucket it falls back to `requestUrl` without a progress bar.
 
 ## Installation
@@ -122,7 +126,10 @@ Open *Settings → Community plugins → Multimedia Auto Upload*.
 | Access mode (OSS) | `private` uses OSS URL signature V1; `public` inserts plain links. |
 | Signature expiry (OSS) | In hours, default 24. |
 | Re-sign on render (OSS) | Signs each image/video/audio again when it is displayed, so notes keep working even with a stale signature. |
-| Auto refresh open notes (OSS) | Every 30 minutes, re-signs links in open notes whose `Expires` is within an hour. Local check only. |
+| Auto refresh open notes (OSS) | Every 30 minutes, re-signs links in open notes that expire within an hour, skipping the focused editor. Local check only. |
+| Backup original before overwrite (OSS) | Saves the current cloud image to `_originals/<key>` before rotate/crop/batch rotate. On by default. |
+| Compress before upload / quality / max width (OSS) | Compress JPEG/WebP and optionally scale down; GIF and SVG are untouched. |
+| Convert to WebP / strip EXIF (OSS) | Re-encode uploads as WebP (extension updated too) and/or remove EXIF/GPS metadata. |
 | Access URL (OSS) | Your custom domain (e.g. `https://cdn.example.com`) or the default bucket domain. |
 | Bucket (OSS) | Still required even with a custom domain, because the signature covers `/bucket/key`. |
 | Legacy base URL (OSS) | Optional. Enables the commands `替换旧图床链接（当前笔记）` and `替换整个仓库的旧图床链接`, which rewrite old links to the new domain. |
@@ -138,8 +145,8 @@ Open *Settings → Community plugins → Multimedia Auto Upload*.
 ## Privacy and network access
 
 - This plugin collects no data. There is no telemetry, no analytics, and no ads.
-- The only network request goes to the PicList address configured in the settings (default: `http://127.0.0.1:36677/upload`, i.e. this computer).
-- Uploads only happen when you paste or drop a file. Existing vault files are never scanned or uploaded.
+- Network requests only go to the backend configured in the settings: your local PicList address (`127.0.0.1:36677`), your self-hosted S3/R2 endpoint, or your Alibaba Cloud OSS domain.
+- Files are only read or uploaded when you paste/drop them or explicitly run a command (upload local attachments, refresh links, rewrite legacy links, cleanup, test connection). The vault is not scanned in the background.
 
 ## Implementation notes
 
