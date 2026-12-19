@@ -36,10 +36,13 @@ Both plugins use different ids (`obsidian-image-auto-upload-plugin` vs `multimed
 - **Two upload paths.** Multipart first; if that fails and the file has a local path (files dropped from the file manager), PicList is asked to read the path directly with `{ "list": ["C:\\...\\a.mp4"] }`.
 - **Built-in S3 upload.** AWS S3, Cloudflare R2, MinIO and Backblaze B2 work without PicList: the plugin signs requests with AWS Signature V4 itself. Choose permanent links for public buckets, or presigned links for private ones.
 - **Built-in Alibaba Cloud OSS upload.** Native OSS signature V1, so links keep working on your custom domain and can stay valid for years.
-- **Real upload progress.** Files are sent with `XMLHttpRequest` so the notice and status bar show a percentage, with a Cancel button to abort the current upload; if the bucket has no CORS rule, it silently falls back to `requestUrl`.
+- **Real upload progress and cancel.** Files are sent with `XMLHttpRequest` so the notice and status bar show a percentage, with a Cancel button to abort the current upload; if the bucket has no CORS rule, it silently falls back to `requestUrl`.
+- **Multipart upload with resume.** Files above a configurable threshold (default 8 MB) are uploaded in parts on OSS; each part records its ETag and cancellation/failure keeps the upload ID and completed parts, so uploading the same file again (same name, size and modification time) resumes where it stopped. A command cleans up unfinished multipart uploads.
+- **Interface language (i18n).** Choose Auto (follow Obsidian), Simplified Chinese or English; the dictionary covers settings, commands, menus, modals and notices.
+- **Master password encryption.** Optionally encrypt the AccessKey ID / Secret stored in `data.json` with PBKDF2-SHA256 + AES-GCM. Obsidian asks for the password on startup; supports changing the password, locking now and removing encryption.
 - **Upload existing local attachments.** Commands upload the local `![[file]]` / `![](...)` media embeds of the current note or the whole vault to OSS and replace them with cloud links (local files are kept).
 - **Unique object names.** Uploads are stored as `20261214-164649-image-a1b2.png`, so pasting the same screenshot twice never overwrites the earlier one.
-- **Right-click image menu.** Right-click an image stored in your OSS bucket to rotate it (90° / 180° / 270° or ±5° fine-tuning), drag a rectangle to crop it (mouse and touch), and overwrite the cloud object; the menu also has copy cloud link, copy image, reset size, and remove (optionally deleting the cloud object too).
+- **Right-click image menu and editor.** Right-click an image stored in your OSS bucket to rotate it (90° / 180° / 270° or ±5° fine-tuning), drag a rectangle to crop it (mouse and touch), and overwrite the cloud object. Crop aspect ratio can be locked (Free / 1:1 / 16:9 / 9:16), and undo/redo works with Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z (or Ctrl+Y). The menu also has copy cloud link, copy image, reset size, and remove (optionally deleting the cloud object too).
 - **Right-click audio/video menu.** Copy cloud link, Save as… (download the file), Save to vault (store it under `media/` and insert `![[...]]`), or remove it (optionally deleting the cloud object).
 - **Backup before overwrite (OSS).** Before a rotate, crop or batch rotate overwrites a cloud image, the current original is saved to `_originals/<key>` in the bucket (toggle, on by default; orphan cleanup skips that folder).
 - **Pre-upload image processing (OSS).** Optional JPEG/WebP quality, maximum width, WebP conversion and EXIF/GPS stripping, applied to pasted/dropped files and to local attachment uploads.
@@ -79,9 +82,10 @@ Pick one upload backend in the settings.
 
 **Alibaba Cloud OSS (native, built in)**
 
-- Uses OSS signature V1, so links do **not** depend on the host: the same signed URL works on the default endpoint and on your custom domain.
-- Set the access URL to your custom domain (for example `https://cdn.example.com`), the bucket name, and a RAM AccessKey that can `PutObject`/`GetObject` on that bucket. Add `ListObjects` / `DeleteObject` if you want to clean up unreferenced objects or remove cloud objects from the right-click menu.
-- Private links are signed for **24 hours** by default. Two mechanisms keep them usable: the plugin **re-signs at render time** (so images/videos always display inside Obsidian) and a **background check every 30 minutes** re-signs links that expire within an hour in open notes, writing through the file layer with `vault.process` and skipping the note you are currently editing (so the cursor never jumps). You can also run `刷新整个仓库即将过期的链接` (refresh expiring links across the vault) or `重新签发私有链接（当前笔记）` manually. All signing steps only compute a local HMAC — no network requests, no traffic. Public read works too if the bucket allows anonymous GET.
+- Supports both signature versions: **V4 (OSS4-HMAC-SHA256, default)** and **V1 (HMAC-SHA1, legacy)**. V4 needs the bucket region (e.g. `cn-hongkong`; standard `*.aliyuncs.com` endpoints are auto-detected) and allows signed URLs up to 7 days. V1 does not sign the Host header, works on default and custom domains, and can use long expiry.
+- Set the access URL to your custom domain (for example `https://cdn.example.com`), the bucket name, and a RAM AccessKey that can `PutObject`/`GetObject` on that bucket. Add `ListObjects` / `DeleteObject` for orphan cleanup and cloud deletes, plus multipart permissions (`InitiateMultipartUpload` / `UploadPart` / `CompleteMultipartUpload` / `AbortMultipartUpload` / `ListParts`) for large files.
+- Private links are signed for **24 hours** by default (V4 up to 7 days / 168 hours; V1 can be longer). Two mechanisms keep them usable: the plugin **re-signs at render time** (so images/videos always display inside Obsidian) and a **background check every 30 minutes** re-signs links that expire within an hour in open notes, writing through the file layer with `vault.process` and skipping the note you are currently editing (so the cursor never jumps). You can also run `刷新整个仓库即将过期的链接` (refresh expiring links across the vault) or `重新签发私有链接（当前笔记）` manually. All signing steps only compute a local HMAC — no network requests, no traffic. Public read works too if the bucket allows anonymous GET.
+- Large files use multipart upload by default above 8 MB (part size 8 MB, configurable). Each completed part and ETag is saved in `data.json` under `_multipart`; re-uploading the same file after cancel/failure resumes from uploaded parts. The `清理未完成的分片上传` command aborts remote upload IDs and clears saved checkpoints.
 - Uploads show a real progress percentage via `XMLHttpRequest`; if CORS is not configured on the bucket it falls back to `requestUrl` without a progress bar.
 
 ## Installation
@@ -118,6 +122,12 @@ Open *Settings → Community plugins → Multimedia Auto Upload*.
 | Setting | Description |
 | --- | --- |
 | Upload provider | `PicList` (local service), `S3` or `Alibaba OSS` (both built into the plugin). |
+| Interface language | `Auto` (follow Obsidian), `简体中文` or `English` (command names update after reloading the plugin). |
+| Signature version (OSS) | `V4` (recommended, OSS4-HMAC-SHA256) or `V1` (legacy, HMAC-SHA1). |
+| Region (OSS, V4) | E.g. `cn-hongkong`, `cn-hangzhou`; auto-detected for standard aliyuncs endpoints. |
+| Multipart threshold (OSS) | MB, default 8; files at or above use multipart upload; 0 disables multipart. |
+| Part size (OSS) | MB, default 8, range 1-512; increased automatically if more than 10000 parts are needed. |
+| Master password encryption | Set / change / remove a master password; while enabled, AK/SK are AES-GCM encrypted in `data.json` and must be unlocked on startup. |
 | PicList endpoint | Defaults to `http://127.0.0.1:36677/upload`. Changes apply immediately. |
 | Access mode (S3) | `public` inserts permanent links; `presigned` inserts key-signed links for private buckets. |
 | Presign expiry (S3) | 1–7 days, the SigV4 maximum. |
@@ -147,6 +157,19 @@ Open *Settings → Community plugins → Multimedia Auto Upload*.
 - This plugin collects no data. There is no telemetry, no analytics, and no ads.
 - Network requests only go to the backend configured in the settings: your local PicList address (`127.0.0.1:36677`), your self-hosted S3/R2 endpoint, or your Alibaba Cloud OSS domain.
 - Files are only read or uploaded when you paste/drop them or explicitly run a command (upload local attachments, refresh links, rewrite legacy links, cleanup, test connection). The vault is not scanned in the background.
+- By default AccessKey ID / Secret are stored as plain text in `data.json`; enable the master password to encrypt them with PBKDF2-SHA256 + AES-GCM so only the ciphertext and an IV/salt are written to disk.
+
+## Testing
+
+The repository has a dependency-free Node test suite (`node --test`) that stubs the Obsidian module and loads `main.js` directly:
+
+```bash
+npm test
+# or
+node --test test/signing.test.js test/crypto.test.js test/multipart.test.js test/i18n.test.js test/crop.test.js test/ui-smoke.test.js
+```
+
+It covers OSS V4 signatures against Aliyun SDK test vectors, AES-GCM master-password encryption/locking, multipart upload and resume, crop aspect-ratio geometry and undo/redo, i18n dictionaries and settings-tab rendering.
 
 ## Implementation notes
 

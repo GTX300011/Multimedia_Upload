@@ -1,0 +1,8 @@
+{
+  "name": "multimedia-auto-upload-tests",
+  "private": true,
+  "description": "Node test suite for the Multimedia Auto Upload Obsidian plugin (no build step).",
+  "scripts": {
+    "test": "node --test test/signing.test.js test/crypto.test.js test/multipart.test.js test/i18n.test.js test/crop.test.js test/ui-smoke.test.js"
+  }
+}

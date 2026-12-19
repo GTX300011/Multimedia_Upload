@@ -29,7 +29,651 @@
 
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice, Modal, Menu, MarkdownView, TFile, normalizePath, requestUrl } = require('obsidian');
+const Obsidian = require('obsidian');
+const {
+  Plugin,
+  PluginSettingTab,
+  Setting: BaseSetting,
+  Notice: BaseNotice,
+  Modal,
+  Menu: BaseMenu,
+  MarkdownView,
+  TFile,
+  normalizePath,
+  requestUrl,
+} = Obsidian;
+
+/* =============================================================================
+ * 一·B、界面语言（i18n）
+ *   - 设置里可选 自动 / 简体中文 / English
+ *   - 中文原文是 key，英文通过 EN_TEXT / EN_PATTERNS / EN_FRAGMENTS 翻译
+ *   - Notice / Setting / Menu 做了轻量包装，自动翻译其中的文案
+ * ========================================================================== */
+
+let UI_LANG = 'zh';
+
+function detectUiLanguage(pref) {
+  if (pref === 'zh' || pref === 'en') return pref;
+  try {
+    const m = window.moment && typeof window.moment.locale === 'function' ? window.moment.locale() : '';
+    if (m) return /^zh/i.test(m) ? 'zh' : 'en';
+  } catch (e) {}
+  try {
+    const l = (typeof localStorage !== 'undefined' && localStorage.getItem('language')) || (typeof navigator !== 'undefined' && navigator.language) || 'en';
+    return /^zh/i.test(l) ? 'zh' : 'en';
+  } catch (e) {
+    return 'en';
+  }
+}
+
+const EN_TEXT = {
+  // ---- 命令 ----
+  '上传当前笔记的本地附件到云端': 'Upload local attachments in current note to cloud',
+  '上传整个仓库的本地附件到云端': 'Upload all local attachments in vault to cloud',
+  '重新签发私有链接（当前笔记）': 'Refresh private links (current note)',
+  '替换旧图床链接（当前笔记）': 'Rewrite legacy image-host links (current note)',
+  '替换整个仓库的旧图床链接': 'Rewrite legacy image-host links (whole vault)',
+  '批量旋转当前笔记的图片': 'Batch rotate images in current note',
+  '清理云端未被引用的对象（死链）': 'Clean up unreferenced cloud objects (dead links)',
+  '刷新整个仓库即将过期的链接': 'Refresh expiring links across the vault',
+  '锁定主密码（清除内存中的密钥）': 'Lock master password (clear keys from memory)',
+  '解锁主密码': 'Unlock master password',
+  '清理未完成的分片上传': 'Clean up unfinished multipart uploads',
+
+  // ---- 菜单 ----
+  '编辑图片（旋转 / 裁剪）': 'Edit image (rotate / crop)',
+  '复制云端链接': 'Copy cloud link',
+  '复制图片': 'Copy image',
+  '另存为…': 'Save as…',
+  '保存到笔记库': 'Save to vault',
+  '重置大小': 'Reset size',
+  '移除图片': 'Remove image',
+  '移除视频': 'Remove video',
+  '移除音频': 'Remove audio',
+  '移除媒体': 'Remove media',
+  '图片': 'image',
+  '视频': 'video',
+  '音频': 'audio',
+  '媒体': 'media',
+
+  // ---- 设置页 ----
+  '界面语言': 'Interface language',
+  '自动（跟随 Obsidian）': 'Auto (follow Obsidian)',
+  '简体中文': '简体中文',
+  'English': 'English',
+  '上传方式': 'Upload provider',
+  'PicList：调用本机 PicList 服务。S3 兼容存储：内置上传，支持 S3 / R2 / MinIO。阿里云 OSS：原生签名，支持 V1/V4、自定义域名和签名链接续期。':
+    'PicList: call the local PicList service. S3-compatible storage: built-in upload for S3 / R2 / MinIO. Alibaba Cloud OSS: native signing with V1/V4, custom domains and renewing signed links.',
+  'PicList 本地服务': 'PicList local service',
+  'S3 兼容存储（内置上传）': 'S3-compatible storage (built in)',
+  '阿里云 OSS（原生签名）': 'Alibaba Cloud OSS (native signing)',
+  '访问方式': 'Access mode',
+  '私有：用 V1/V4 URL 签名访问，桶保持私有。公开读：桶允许匿名读，链接不带签名。':
+    'Private: access with V1/V4 signed URLs, bucket stays private. Public read: bucket allows anonymous read and links have no signature.',
+  '私有（URL 签名）': 'Private (signed URL)',
+  '公开读（永久链接）': 'Public read (permanent links)',
+  '签名版本': 'Signature version',
+  'V4（OSS4-HMAC-SHA256）：更安全，阿里云推荐，有效期最长 7 天。V1：旧版 HMAC-SHA1 签名，兼容已有链接，有效期可设很长。':
+    'V4 (OSS4-HMAC-SHA256): stronger and recommended by Alibaba Cloud; signed URLs last up to 7 days. V1: legacy HMAC-SHA1, compatible with old links and long expiry.',
+  'V4（推荐）': 'V4 (recommended)',
+  'V1（兼容）': 'V1 (legacy)',
+  '地域 Region（V4）': 'Region (V4)',
+  'Bucket 所在地域，例如 cn-hongkong、cn-hangzhou、cn-shanghai；使用标准 aliyuncs 域名时可自动识别。':
+    'Region of the bucket, e.g. cn-hongkong, cn-hangzhou, cn-shanghai. Automatically detected for standard aliyuncs endpoints.',
+  '签名有效期（小时）': 'Signature validity (hours)',
+  '默认 24 小时。V4 最长 7 天（168 小时），靠渲染时签名和自动续期保持可用。':
+    'Default 24 hours. V4 allows up to 7 days (168 hours); render-time signing and auto refresh keep links usable.',
+  '默认 24 小时。链接很短命，但下面两个开关会让它"用起来不过期"。':
+    'Default 24 hours. Links are short-lived, but the two switches below make them feel permanent.',
+  'V4 最长 168 小时（7 天）；V1 可以设得很长。链接很短命时靠下面的渲染时签名和自动续期保持可用。':
+    'V4 allows up to 168 hours (7 days); V1 can be much longer. Short-lived links are kept usable by render-time signing and auto refresh below.',
+  '渲染时重新签名': 'Re-sign at render time',
+  '显示图片/视频的瞬间现签一个地址，笔记里存的是旧签名也没关系。推荐开启。':
+    'Signs a fresh URL whenever an image/video is displayed, so stale signatures stored in notes do not matter. Recommended.',
+  '自动续期（打开的笔记）': 'Auto refresh (open notes)',
+  '每 30 分钟把已打开且未在编辑中的笔记里即将过期的链接重签并写回（文件层改写，不移动光标）。可用命令「刷新整个仓库即将过期的链接」手动扫全仓库。':
+    'Every 30 minutes, re-signs expiring links in open notes that are not being edited (file-layer rewrite, cursor never moves). Run the vault-wide refresh command to scan every note.',
+  '访问地址': 'Access URL',
+  '自定义域名或默认域名，例：https://cdn.example.com；上传和读取都用它。':
+    'Custom domain or default bucket domain, e.g. https://cdn.example.com. Used for uploads and reads.',
+  'Bucket': 'Bucket',
+  '桶名。即使是自定义域名，签名里也需要它。': 'Bucket name. Required for signing even when using a custom domain.',
+  'Access Key ID': 'Access Key ID',
+  'RAM 子账号的 AccessKey': 'AccessKey of a RAM sub-account',
+  'Access Key Secret': 'Access Key Secret',
+  '明文保存在 data.json，请用最小权限的密钥': 'Saved in data.json (or encrypted with the master password). Use a minimal-permission key.',
+  '对象名前缀': 'Object key prefix',
+  '相当于目录，默认 obsidian': 'Folder-like prefix, default obsidian',
+  '公开访问前缀': 'Public URL prefix',
+  '留空则使用上面的访问地址': 'Leave empty to use the access URL above',
+  '旧图床前缀（可选）': 'Legacy image-host prefix (optional)',
+  '用于「替换旧图床链接」命令，例如 https://old-cdn.example.com': 'Used by the legacy link rewrite commands, e.g. https://old-cdn.example.com',
+  '分片上传阈值（MB，0 = 关闭）': 'Multipart threshold (MB, 0 = off)',
+  '文件大于等于该大小时改用分片上传，支持进度、取消和断点续传（取消/失败后再次粘贴同一文件会从已上传的分片继续）。默认 8。':
+    'Files at or above this size use multipart upload with progress, cancel and resume (pasting the same file again after cancel/failure resumes uploaded parts). Default 8.',
+  '分片大小（MB，1-512）': 'Part size (MB, 1-512)',
+  '每个分片的大小，默认 8 MB；片数超过 10000 时会自动增大。': 'Size of each part, default 8 MB; automatically increased if more than 10000 parts are needed.',
+  '覆盖前备份原图': 'Back up original before overwrite',
+  '旋转、裁剪、批量旋转覆盖云端图片前，把当前原图另存到 _originals/<key>。推荐开启。':
+    'Before rotate, crop or batch rotate overwrites a cloud image, save the current original to _originals/<key>. Recommended.',
+  '上传前压缩图片': 'Compress images before upload',
+  '按质量压缩 JPG/WebP（PNG 不转格式时仅缩放/去 EXIF；GIF、SVG 不处理）。仅 OSS 模式生效，也作用于「本地附件上传」。':
+    'Compress JPG/WebP by quality (PNG is only scaled/EXIF-stripped; GIF and SVG untouched). OSS only; also applies to local attachment uploads.',
+  '图片质量（1-100）': 'Image quality (1-100)',
+  '压缩或转 WebP 时使用，默认 82。': 'Used when compressing or converting to WebP, default 82.',
+  '最大宽度（px，0 = 不限制）': 'Max width (px, 0 = unlimited)',
+  '超过时等比缩小；和压缩/转 WebP 一起生效。': 'Larger images are scaled down proportionally; works with compression / WebP.',
+  '上传前转成 WebP': 'Convert to WebP before upload',
+  '体积更小（扩展名会一起改为 .webp）；带动画的内容不要开启。': 'Smaller files (extension also becomes .webp); do not enable for animated images.',
+  '上传前去 EXIF（含 GPS）': 'Strip EXIF (including GPS) before upload',
+  '重新编码图片以移除 EXIF 等元数据（PNG/JPG/WebP/BMP；GIF、SVG 不处理）。': 'Re-encodes images to remove EXIF metadata (PNG/JPG/WebP/BMP; GIF and SVG untouched).',
+  '公开读：桶允许公共读（或前面挂了 CDN），链接永久有效。私有：桶保持私有，插入的是带密钥签名的预签名链接，最长 7 天。':
+    'Public: bucket allows public read (or sits behind a CDN), links never expire. Private: bucket stays private and presigned links (SigV4, max 7 days) are inserted.',
+  '公开读（永久链接）': 'Public (permanent links)',
+  '私有（预签名链接）': 'Private (presigned links)',
+  '链接有效期（天）': 'Link validity (days)',
+  'SigV4 预签名上限为 7 天。过期后运行命令「重新签发私有链接（当前笔记）」即可续期。':
+    'SigV4 presign limit is 7 days. Run "Refresh private links (current note)" to renew.',
+  '例如 https://cdn.example.com 或 R2 的 https://pub-xxxx.r2.dev。留空则直接用桶地址（要求桶允许公共读）。':
+    'For example https://cdn.example.com or R2 https://pub-xxxx.r2.dev. Leave empty to use the bucket URL (requires public read).',
+  'MinIO / R2 / B2 一般保持开启；AWS S3 可以关闭，改用虚拟主机风格（bucket.s3.region.amazonaws.com）。':
+    'Keep on for MinIO / R2 / B2; turn off for AWS S3 virtual-host style (bucket.s3.region.amazonaws.com).',
+  'PicList 上传地址': 'PicList upload URL',
+  'PicList 内置服务的上传接口，默认 http://127.0.0.1:36677/upload。改完立即生效，不需要重启。':
+    'Upload endpoint of the built-in PicList server, default http://127.0.0.1:36677/upload. Applies immediately.',
+  '主密码加密': 'Master password encryption',
+  '当前未加密：AccessKey ID / Secret 以明文保存在 data.json。设置主密码后会改用 AES-GCM 加密，启动时需要解锁。':
+    'Not encrypted: AccessKey ID / Secret are stored in plain text in data.json. Set a master password to encrypt them with AES-GCM; you will unlock on startup.',
+  '已加密（当前已锁定）：AccessKey 已加密保存，请解锁后才能上传。':
+    'Encrypted (locked): AccessKeys are stored encrypted; unlock before uploading.',
+  '已加密（当前已解锁）：AccessKey 只在内存中明文存在，写入 data.json 时使用 AES-GCM 加密。':
+    'Encrypted (unlocked): AccessKeys exist in memory only and are encrypted with AES-GCM when written to data.json.',
+  '设置主密码': 'Set master password',
+  '修改主密码': 'Change master password',
+  '立即锁定': 'Lock now',
+  '移除加密': 'Remove encryption',
+  '解锁': 'Unlock',
+  '图片处理策略': 'Image handling strategy',
+  'auto：检测到官方 Image Auto Upload 已启用时，把图片让给它，本插件只处理音频/视频；always：图片也由本插件上传（此时不要再开官方插件，否则一张图会被传两次）；never：永远只处理音频/视频。':
+    'auto: hand images to the official Image Auto Upload plugin when enabled and only handle audio/video here; always: upload images here too (do not enable the official plugin); never: only handle audio/video.',
+  'auto（与官方插件共存，推荐）': 'auto (coexist with official plugin, recommended)',
+  'always（图片也归本插件）': 'always (handle images here too)',
+  'never（只做音视频）': 'never (audio/video only)',
+  '当前生效状态': 'Current status',
+  '测试连接': 'Test connection',
+  '真实上传一个几十字节的测试对象，验证访问地址、桶名、密钥和写权限。': 'Uploads a tiny test object to verify the access URL, bucket, keys and write permission.',
+  '真实上传一个几十字节的测试对象，验证 Endpoint、Region、密钥和写权限。': 'Uploads a tiny test object to verify the Endpoint, Region, keys and write permission.',
+  '向 PicList 发一次心跳请求，确认服务是否在运行。': 'Sends a heartbeat request to PicList to confirm it is running.',
+  '测试': 'Test',
+  '测试中…': 'Testing…',
+  '连接正常': 'Connection OK',
+  '失败：': 'Failed: ',
+  '恢复默认': 'Restore defaults',
+  '重置': 'Reset',
+  '已恢复默认设置': 'Default settings restored',
+  '已恢复默认设置（主密码加密保持不变）': 'Default settings restored (master password encryption kept)',
+
+  // ---- 提示 / 通知 ----
+  '尚未设置主密码': 'No master password is set',
+  '已锁定主密码': 'Master password locked',
+  '已解锁': 'Unlocked',
+  '已经解锁': 'Already unlocked',
+  '请先解锁当前主密码': 'Unlock the current master password first',
+  '请先解锁再移除主密码': 'Unlock before removing the master password',
+  '已修改主密码': 'Master password changed',
+  '已启用主密码加密': 'Master password encryption enabled',
+  '已移除主密码加密（密钥将以明文保存在 data.json）': 'Encryption removed (keys will be saved in plain text in data.json)',
+  '已锁定：请先在插件设置里输入主密码解锁，或运行命令「解锁主密码」':
+    'Locked: unlock with the master password in plugin settings or run the "Unlock master password" command',
+  '仅 OSS 上传方式可用': 'Only available with the OSS provider',
+  '没有未完成的分片上传': 'No unfinished multipart uploads',
+  '正在取消未完成的分片上传…': 'Cancelling unfinished multipart uploads…',
+  '取消': 'Cancel',
+  '上传失败：': 'Upload failed: ',
+  '已取消上传': 'Upload cancelled',
+  '当前笔记里没有本地媒体附件': 'No local media attachments in the current note',
+  '上传本地附件…': 'Uploading local attachments…',
+  '写回笔记失败：': 'Failed to write note: ',
+  '正在扫描本地附件…': 'Scanning local attachments…',
+  '没有找到本地媒体附件': 'No local media attachments found',
+  '当前上传方式不需要续期': 'Current provider does not need link renewal',
+  '当前笔记里没有需要续期的私有链接': 'No private links to renew in the current note',
+  '已重新签发': 'Re-signed ',
+  '没有链接被更新': 'No links were updated',
+  '当前笔记里没有匹配的旧链接（检查设置里的「旧图床前缀」）': 'No matching legacy links in the current note (check the legacy image-host prefix)',
+  '请先在设置里填写「旧图床前缀」': 'Fill in the legacy image-host prefix in settings first',
+  '仓库里没有匹配的旧链接': 'No matching legacy links in the vault',
+  '开始替换…': 'Rewriting…',
+  '正在扫描仓库…': 'Scanning vault…',
+  '正在扫描仓库里的链接…': 'Scanning links in vault…',
+  '当前不是私有（签名）模式': 'Not in private (signed) mode',
+  '没有已过期或 24 小时内过期的链接': 'No expired links or links expiring within 24 hours',
+  '正在刷新…': 'Refreshing…',
+  '已删除云端对象并从笔记移除': 'Cloud object deleted and removed from note',
+  '删除失败：': 'Delete failed: ',
+  '请在编辑模式下使用': 'Use this in editor mode',
+  '原图备份失败，继续覆盖云端图片': 'Failed to back up the original; overwriting the cloud image anyway',
+  '已保存并覆盖云端图片（原图已备份到 _originals/）': 'Saved and overwrote the cloud image (original backed up to _originals/)',
+  '已保存并覆盖云端图片': 'Saved and overwrote the cloud image',
+  '没找到对应的媒体': 'Matching media not found',
+  '这张图没有设置尺寸': 'This image has no size set',
+  '已复制链接': 'Link copied',
+  '复制失败': 'Copy failed',
+  '已复制图片': 'Image copied',
+  '复制图片失败': 'Failed to copy image',
+  '已开始下载：': 'Download started: ',
+  '另存为失败：': 'Save as failed: ',
+  '已保存到笔记库：': 'Saved to vault: ',
+  '保存到笔记库失败：': 'Failed to save to vault: ',
+  '当前笔记里没有 OSS 图片': 'No OSS images in the current note',
+  '正在扫描笔记与对象存储…': 'Scanning notes and object storage…',
+  '扫描失败：': 'Scan failed: ',
+  '正在删除…': 'Deleting…',
+  '删除完成：': 'Delete finished: ',
+  '批量旋转中…': 'Batch rotating…',
+  '批量旋转完成：': 'Batch rotate finished: ',
+  '开始上传': 'Start upload',
+  '开始刷新': 'Start refresh',
+  '开始替换': 'Start rewrite',
+  '移除加密': 'Remove encryption',
+
+  // ---- 主密码弹窗 ----
+  '主密码': 'Master password',
+  '解锁主密码': 'Unlock master password',
+  '请输入主密码以解密 AccessKey（AK/SK）。': 'Enter the master password to decrypt the AccessKeys (AK/SK).',
+  '设置主密码': 'Set master password',
+  '修改主密码': 'Change master password',
+  '设置后 AccessKey ID / Secret 会加密保存到 data.json；每次启动 Obsidian 需要输入主密码解锁。忘记密码无法找回。':
+    'AccessKey ID / Secret will be encrypted in data.json; Obsidian will ask for the master password on every start. A forgotten password cannot be recovered.',
+  '加密保存': 'Encrypt and save',
+  '修改并加密': 'Change and encrypt',
+  '确认主密码': 'Confirm master password',
+  '至少 4 位': 'At least 4 characters',
+  '再输入一次': 'Enter again',
+  '确定': 'OK',
+  '处理中…': 'Working…',
+  '两次输入不一致': 'Passwords do not match',
+  '主密码至少 4 位': 'Master password must be at least 4 characters',
+  '密码错误或数据已损坏': 'Wrong password or corrupted data',
+  '取消': 'Cancel',
+
+  // ---- 编辑图片 / 弹窗 ----
+  '编辑图片（旋转 / 裁剪）': 'Edit image (rotate / crop)',
+  '加载中…': 'Loading…',
+  '加载失败：': 'Load failed: ',
+  '↺ 左转 90°': '↺ Rotate left 90°',
+  '↻ 右转 90°': '↻ Rotate right 90°',
+  '⟲ 180°': '⟲ 180°',
+  '重置裁剪': 'Reset crop',
+  '裁剪比例': 'Crop aspect ratio',
+  '锁定后拖拽框选和调整大小都会保持比例；自由 = 不限制。': 'Selection and resizing keep this ratio when locked; Free = unrestricted.',
+  '自由': 'Free',
+  '1:1 正方形': '1:1 Square',
+  '16:9 横屏': '16:9 Landscape',
+  '9:16 竖屏': '9:16 Portrait',
+  '微调角度（±5° 纠偏）': 'Fine angle (±5° correction)',
+  '0° 表示不微调；拖动滑块后图片会按角度旋转，边缘补白。': '0° means no fine rotation; dragging the slider rotates the image and fills edges with white.',
+  '↶ 撤销': '↶ Undo',
+  '↷ 重做': '↷ Redo',
+  '保存并覆盖': 'Save and overwrite',
+  '保存中…': 'Saving…',
+  '保存失败：': 'Save failed: ',
+  '原图': 'Original',
+  '保存为': 'Saved as',
+  '（已裁剪）': ' (cropped)',
+  '；框外拖动重新框选，框内拖动移动，拖边缘/角调整大小': '; drag outside to reselect, inside to move, edges/corners to resize',
+  '正在保存…': 'Saving…',
+  '移除': 'Remove',
+  '对象：': 'Object: ',
+  '删除云端对象不可恢复（除非桶开启了版本控制）。': 'Deleting cloud objects cannot be undone (unless bucket versioning is enabled).',
+  '仅移除笔记': 'Remove from note only',
+  '移除并删除云端': 'Remove and delete from cloud',
+  '批量旋转当前笔记的图片': 'Batch rotate images in current note',
+  '将旋转这篇笔记里的': 'Rotate ',
+  '张 OSS 图片，并覆盖云端对象。': ' OSS images in this note and overwrite the cloud objects.',
+  '覆盖前会把原图另存到 _originals/ 备份。': 'The current originals will be backed up to _originals/ first.',
+  '当前未开启「覆盖前备份原图」，覆盖后不可恢复。': 'Backup original before overwrite is off; overwrite cannot be undone.',
+  '↺ 全部左转 90°': '↺ Rotate all left 90°',
+  '↻ 全部右转 90°': '↻ Rotate all right 90°',
+  '⟲ 全部 180°': '⟲ All 180°',
+  '清理未被引用的云端对象': 'Clean up unreferenced cloud objects',
+  '桶里共 ': 'Bucket has ',
+  '个对象，其中 ': ' objects, of which ',
+  '个没有被任何 Markdown 笔记引用，合计 ': ' are not referenced by any Markdown note, total ',
+  '只扫描了笔记里的 OSS 链接；_originals/ 备份目录已排除。取消勾选你不确定的对象，只删除选中的。':
+    'Only OSS links in notes were scanned; the _originals/ backup folder is excluded. Uncheck objects you are unsure about and only selected objects are deleted.',
+  '全选': 'Select all',
+  '全不选': 'Select none',
+  '删除选中的 ': 'Delete selected ',
+  ' 个对象': ' objects',
+  '未选中任何对象': 'Nothing selected',
+  '未选中': 'Nothing selected',
+  '字节': 'bytes',
+
+  // ---- 错误信息（会出现在 Notice 里）----
+  '未填写 Bucket': 'Bucket is missing',
+  '未填写 AccessKey ID / Secret': 'AccessKey ID / Secret is missing',
+  '未填写 OSS 访问地址': 'OSS access URL is missing',
+  '未填写 OSS 地域（Region），V4 签名必填，例如 cn-hongkong': 'OSS Region is required for V4 (e.g. cn-hongkong)',
+  '未填写 Endpoint': 'Endpoint is missing',
+  '未填写 Access Key ID / Secret Access Key': 'Access Key ID / Secret Access Key is missing',
+  '当前不是私有（签名）模式': 'Not in private (signed) mode',
+  '主密码已锁定，请先解锁': 'Master password is locked; unlock first',
+  '请先解锁': 'Unlock first',
+  '请先解锁再移除主密码': 'Unlock before removing the master password',
+  '主密码已锁定，请先解锁': 'Master password is locked; unlock first',
+  '图片预处理失败，按原图上传': 'Image preprocessing failed; uploading original',
+  'Path-style 访问': 'Path-style access',
+  '自动：跟随 Obsidian 语言设置；也可以固定为简体中文或 English。': 'Auto follows Obsidian; or fix it to Simplified Chinese / English.',
+  '官方 Image Auto Upload：已启用': 'Official Image Auto Upload: enabled',
+  '官方 Image Auto Upload：未启用': 'Official Image Auto Upload: disabled',
+  '图片：由本插件上传': 'Images: uploaded by this plugin',
+  '图片：不由本插件上传': 'Images: not handled by this plugin',
+  '未配置桶': 'no bucket configured',
+  'S3 服务地址。R2：https://<accountid>.r2.cloudflarestorage.com；MinIO：http://127.0.0.1:9000': 'S3 service endpoint. R2: https://<accountid>.r2.cloudflarestorage.com; MinIO: http://127.0.0.1:9000',
+  'R2 填 auto；AWS 填具体区域（如 us-east-1）；MinIO 一般填 us-east-1': 'Use auto for R2; the real region for AWS (e.g. us-east-1); usually us-east-1 for MinIO.',
+  '存储桶名称': 'Bucket name',
+  '建议使用只有该桶读写权限的密钥': 'Use a key with read/write access to this bucket only',
+  '会明文保存在插件目录的 data.json，请务必使用权限最小的密钥': 'Stored in data.json (plain text unless a master password is set); use a minimal-permission key.',
+  '相当于目录，可留空。默认 obsidian，上传后对象名形如 obsidian/文件名.mp4': 'Folder-like prefix, optional. Default obsidian; objects become obsidian/filename.mp4.',
+  '提示：私有桶的预签名链接只能续期、不能永久化 —— 想长期有效请把桶接到 CDN 或带令牌的网关，然后把地址填进「公开访问前缀」。':
+    'Tip: presigned links for private buckets can only be renewed, not made permanent. For permanent links, put a CDN or token gateway in front and fill in "Public URL prefix".',
+  '支持的格式 —— 图片：png / jpg / jpeg / gif / webp / bmp / svg / avif；音频：mp3 / wav / m4a / aac / flac / ogg / opus；视频：mp4 / webm / mov / mkv / m4v / avi。':
+    'Supported formats — Image: png / jpg / jpeg / gif / webp / bmp / svg / avif; Audio: mp3 / wav / m4a / aac / flac / ogg / opus; Video: mp4 / webm / mov / mkv / m4v / avi.',
+  '上传失败时（PicList 未启动、S3 鉴权失败等），插件会弹出提示，并按 Obsidian 的「新附件默认位置」把文件保存到本地，插入 ![[路径]]，行为和原生一致。':
+    'When an upload fails (PicList not running, S3 auth failed, etc.), a notice appears and the file is saved locally using Obsidian\'s default attachment location and inserted as ![[path]], just like native behaviour.',
+  '上传本地附件': 'Upload local attachments',
+  '上传整个仓库的本地附件': 'Upload local attachments in vault',
+  '替换旧图床链接': 'Rewrite legacy image-host links',
+  '刷新即将过期的链接': 'Refresh expiring links',
+  '移除主密码加密': 'Remove master password encryption',
+  '移除后 AccessKey ID / Secret 会以明文保存在插件目录的 data.json。': 'After removal, AccessKey ID / Secret will be stored in plain text in data.json.',
+  '确定要移除吗？': 'Are you sure you want to remove it?',
+  '解锁主密码': 'Unlock master password',
+  '请输入主密码以解密 AccessKey（AK/SK）。': 'Enter the master password to decrypt the AccessKeys (AK/SK).',
+  '设置主密码': 'Set master password',
+  '修改主密码': 'Change master password',
+  '设置后 AccessKey ID / Secret 会加密保存到 data.json；每次启动 Obsidian 需要输入主密码解锁。忘记密码无法找回。':
+    'AccessKey ID / Secret will be encrypted in data.json; Obsidian asks for the master password on every start. A forgotten password cannot be recovered.',
+  '会直接修改笔记内容，建议先备份仓库。': 'This modifies note contents directly; back up your vault first.',
+  '覆盖前会把原图另存到 _originals/ 备份。': 'The current originals will be backed up to _originals/ first.',
+  '当前未开启「覆盖前备份原图」，覆盖后不可恢复。': 'Backup original before overwrite is off; overwrite cannot be undone.',
+};
+
+// 动态文案（带数字/文件名等）：按顺序匹配，命中即返回
+const EN_PATTERNS = [
+  [/^正在上传…$/, 'Uploading…'],
+  [/^正在上传 1\/(\d+)…$/, 'Uploading 1/$1…'],
+  [/^正在上传 \((\d+)\/(\d+)\)：(.*)　(\d+)%$/, 'Uploading ($1/$2): $3 $4%'],
+  [/^正在上传 \((\d+)\/(\d+)\)：(.*)$/, 'Uploading ($1/$2): $3'],
+  [/^上传失败：(.*)\n(.*)$/, 'Upload failed: $1\n$2'],
+  [/^上传失败：(.*)$/, 'Upload failed: $1'],
+  [/^正在上传本地附件…$/, 'Uploading local attachments…'],
+  [/^上传本地附件 \((\d+)\/(\d+)\)：(.*)$/, 'Upload local attachment ($1/$2): $3'],
+  [/^正在扫描本地附件…$/, 'Scanning local attachments…'],
+  [/^上传本地附件…$/, 'Uploading local attachments…'],
+  [/^处理 \((\d+)\/(\d+)\)：(.*)$/, 'Processing ($1/$2): $3'],
+  [/^写回笔记失败：(.*)$/, 'Failed to write note: $1'],
+  [/^本地附件上传完成：成功 (\d+) 处(?:，失败 (\d+) 处)?$/, (m) => 'Local attachments uploaded: ' + m[1] + ' succeeded' + (m[2] ? ', ' + m[2] + ' failed' : '')],
+  [/^完成：(\d+) 篇笔记，(\d+) 处附件(?:，失败 (\d+) 处)?$/, (m) => 'Finished: ' + m[1] + ' notes, ' + m[2] + ' attachments' + (m[3] ? ', ' + m[3] + ' failed' : '')],
+  [/^正在取消未完成的分片上传…$/, 'Cancelling unfinished multipart uploads…'],
+  [/^取消 \((\d+)\/(\d+)\)：(.*)$/, 'Abort ($1/$2): $3'],
+  [/^已清理分片断点：成功 (\d+) 个(?:，失败 (\d+) 个)?$/, (m) => 'Multipart checkpoints cleared: ' + m[1] + ' succeeded' + (m[2] ? ', ' + m[2] + ' failed' : '')],
+  [/^正在扫描仓库…$/, 'Scanning vault…'],
+  [/^替换中 \((\d+)\/(\d+)\)：(.*)$/, 'Rewriting ($1/$2): $3'],
+  [/^完成：(\d+) 个文件，(\d+) 条链接(?:，失败 (\d+) 个)?$/, (m) => 'Finished: ' + m[1] + ' files, ' + m[2] + ' links' + (m[3] ? ', ' + m[3] + ' failed' : '')],
+  [/^已重新签发 (\d+) 条链接$/, 'Re-signed $1 links'],
+  [/^已替换 (\d+) 条旧链接$/, 'Rewrote $1 legacy links'],
+  [/^已在 (\d+) 个文件里替换约 (\d+) 条链接。$/, 'Rewrite about $2 links in $1 files.'],
+  [/^旧前缀：(.*)$/, 'Old prefix: $1'],
+  [/^新地址：(.*)$/, 'New base: $1'],
+  [/^这会直接修改笔记内容，建议先备份仓库。$/, 'This modifies note contents directly; back up your vault first.'],
+  [/^将在 (\d+) 个文件里重新签发 (\d+) 条链接（已过期或 24 小时内过期）。$/, 'Re-sign $2 links in $1 files (expired or expiring within 24 hours).'],
+  [/^只替换签名地址，不改图片\/音视频内容。$/, 'Only signed URLs are replaced; image/audio/video content is untouched.'],
+  [/^建议先备份仓库。$/, 'Back up your vault first.'],
+  [/^正在扫描仓库里的链接…$/, 'Scanning links in vault…'],
+  [/^正在刷新…$/, 'Refreshing…'],
+  [/^刷新中 \((\d+)\/(\d+)\)：(.*)$/, 'Refreshing ($1/$2): $3'],
+  [/^完成：(\d+) 个文件，(\d+) 条链接(?:，失败 (\d+) 个)?$/, (m) => 'Finished: ' + m[1] + ' files, ' + m[2] + ' links' + (m[3] ? ', ' + m[3] + ' failed' : '')],
+  [/^将上传 (\d+) 处本地附件到 OSS 并替换链接。$/, 'Upload $1 local attachments to OSS and replace the links.'],
+  [/^原文件保留在本地，不会删除。$/, 'Local files are kept and never deleted.'],
+  [/^将在 (\d+) 篇笔记里上传 (\d+) 处本地附件到 OSS 并替换链接。$/, 'Upload $2 local attachments in $1 notes to OSS and replace the links.'],
+  [/^同一个本地文件只会上传一次；原文件保留在本地。$/, 'Each local file is uploaded once; local files are kept.'],
+  [/^将旋转这篇笔记里的 (\d+) 张 OSS 图片，并覆盖云端对象。(.*)$/, (m) => 'Rotate ' + m[1] + ' OSS images in this note and overwrite the cloud objects.' + (m[2] ? ' ' + tt(m[2]) : '')],
+  [/^桶里共 (\d+) 个对象，其中 (\d+) 个没有被任何 Markdown 笔记引用，合计 (.*) KB。$/, (m) => 'Bucket has ' + m[1] + ' objects; ' + m[2] + ' are not referenced by any Markdown note (' + m[3] + ' KB total).'],
+  [/^删除选中的 (\d+) 个对象$/, 'Delete $1 selected objects'],
+  [/^删除选中的 (\d+) 个对象$/, 'Delete $1 selected objects'],
+  [/^正在扫描笔记与对象存储…$/, 'Scanning notes and object storage…'],
+  [/^扫描失败：(.*)$/, 'Scan failed: $1'],
+  [/^没有发现未被引用的对象（共 (\d+) 个对象）$/, 'No unreferenced objects found (' + '$1' + ' objects total)'],
+  [/^正在删除…$/, 'Deleting…'],
+  [/^删除 \((\d+)\/(\d+)\)：(.*)$/, 'Delete ($1/$2): $3'],
+  [/^删除完成：成功 (\d+) 个(?:，失败 (\d+) 个)?$/, (m) => 'Delete finished: ' + m[1] + ' succeeded' + (m[2] ? ', ' + m[2] + ' failed' : '')],
+  [/^批量旋转中…$/, 'Batch rotating…'],
+  [/^批量旋转 \((\d+)\/(\d+)\)：(.*)$/, 'Batch rotate ($1/$2): $3'],
+  [/^批量旋转完成：成功 (\d+) 张(?:，失败 (\d+) 张)?$/, (m) => 'Batch rotate finished: ' + m[1] + ' succeeded' + (m[2] ? ', ' + m[2] + ' failed' : '')],
+  [/^已开始下载：(.*)$/, 'Download started: $1'],
+  [/^另存为失败：(.*)$/, 'Save as failed: $1'],
+  [/^已保存到笔记库：(.*)$/, 'Saved to vault: $1'],
+  [/^保存到笔记库失败：(.*)$/, 'Failed to save to vault: $1'],
+  [/^保存失败：(.*)$/, 'Save failed: $1'],
+  [/^删除失败：(.*)$/, 'Delete failed: $1'],
+  [/^移除失败：(.*)$/, 'Remove failed: $1'],
+  [/^删除云端对象不可恢复（除非桶开启了版本控制）。$/, 'Deleting cloud objects cannot be undone (unless bucket versioning is enabled).'],
+  [/^注意：仓库里有 (\d+) 篇笔记引用了它，删除云端后其他笔记里的这个(.*)也会失效。$/, (m) => 'Note: ' + m[1] + ' notes reference this object; deleting it from the cloud will break them too.'],
+  [/^对象：(.*)$/, 'Object: $1'],
+  [/^将旋转这篇笔记里的 (\d+) 张 OSS 图片，并覆盖云端对象。覆盖前会把原图另存到 _originals\/ 备份。$/, 'Rotate $1 OSS images in this note and overwrite the cloud objects. The current originals will be backed up to _originals/ first.'],
+  [/^将旋转这篇笔记里的 (\d+) 张 OSS 图片，并覆盖云端对象。当前未开启「覆盖前备份原图」，覆盖后不可恢复。$/, 'Rotate $1 OSS images in this note and overwrite the cloud objects. Backup original before overwrite is off; overwrite cannot be undone.'],
+  [/^已复制链接$/, 'Link copied'],
+  [/^这张图没有设置尺寸$/, 'This image has no size set'],
+  [/^没找到对应的媒体$/, 'Matching media not found'],
+  [/^音频 \/ 视频：上传到 OSS（(.*)）$/, (m) => 'Audio / video: upload to OSS (' + (m[1] === '未配置桶' ? 'no bucket configured' : m[1]) + ')'],
+  [/^音频 \/ 视频：上传到 S3（(.*)）$/, (m) => 'Audio / video: upload to S3 (' + (m[1] === '未配置桶' ? 'no bucket configured' : m[1]) + ')'],
+  [/^音频 \/ 视频：上传到 PicList$/, 'Audio / video: upload to PicList'],
+  [/^上传本地附件\)$/, 'Upload local attachments)'],
+  [/^移除加密$/, 'Remove encryption'],
+  [/^删除选中的 (\d+) 个对象$/, 'Delete $1 selected objects'],
+  [/^未选中任何对象$/, 'Nothing selected'],
+  [/^全选$/, 'Select all'],
+  [/^全不选$/, 'Select none'],
+  [/^正在扫描仓库…$/, 'Scanning vault…'],
+  [/^正在扫描本地附件…$/, 'Scanning local attachments…'],
+  [/^上传本地附件…$/, 'Uploading local attachments…'],
+  [/^刷新中 \((\d+)\/(\d+)\)：(.*)$/, 'Refreshing ($1/$2): $3'],
+  [/^替换中 \((\d+)\/(\d+)\)：(.*)$/, 'Rewriting ($1/$2): $3'],
+  [/^删除 \((\d+)\/(\d+)\)：(.*)$/, 'Delete ($1/$2): $3'],
+  [/^批量旋转 \((\d+)\/(\d+)\)：(.*)$/, 'Batch rotate ($1/$2): $3'],
+  [/^取消 \((\d+)\/(\d+)\)：(.*)$/, 'Abort ($1/$2): $3'],
+  [/^上传本地附件 \((\d+)\/(\d+)\)：(.*)$/, 'Upload local attachment ($1/$2): $3'],
+  [/^处理 \((\d+)\/(\d+)\)：(.*)$/, 'Processing ($1/$2): $3'],
+];
+
+// 兜底：把残留的固定短语替换成英文（用于拼接出来的长句）
+const EN_FRAGMENTS = [
+  ['✅ 连接正常', '✅ Connection OK'],
+  ['连接正常', 'Connection OK'],
+  ['❌ 失败：', '❌ Failed: '],
+  ['失败：', 'Failed: '],
+  ['正在上传', 'Uploading'],
+  ['正在扫描', 'Scanning'],
+  ['正在刷新', 'Refreshing'],
+  ['正在删除', 'Deleting'],
+  ['正在替换', 'Rewriting'],
+  ['上传失败：', 'Upload failed: '],
+  ['保存失败：', 'Save failed: '],
+  ['删除失败：', 'Delete failed: '],
+  ['扫描失败：', 'Scan failed: '],
+  ['写回笔记失败：', 'Failed to write note: '],
+  ['另存为失败：', 'Save as failed: '],
+  ['保存到笔记库失败：', 'Failed to save to vault: '],
+  ['复制失败', 'Copy failed'],
+  ['复制图片失败', 'Failed to copy image'],
+  ['加载失败：', 'Load failed: '],
+  ['未选中任何对象', 'Nothing selected'],
+  ['未选中', 'Nothing selected'],
+  ['全选', 'Select all'],
+  ['全不选', 'Select none'],
+  ['删除选中的 ', 'Delete selected '],
+  [' 个对象', ' objects'],
+  ['个对象', ' objects'],
+  ['个文件', ' files'],
+  ['条链接', ' links'],
+  ['篇笔记', ' notes'],
+  ['处附件', ' attachments'],
+  ['张', ' images'],
+  ['成功 ', 'succeeded '],
+  ['，失败 ', ', '],
+  [' 个', ' failed'],
+  [' 张', ' failed'],
+  [' 处', ' failed'],
+  ['；', '; '],
+  ['，', ', '],
+  ['：', ': '],
+  ['（', ' ('],
+  ['）', ')'],
+];
+
+const EN_FRAGMENTS_SORTED = EN_FRAGMENTS.slice().sort((a, b) => b[0].length - a[0].length);
+
+/** 界面文案翻译：中文模式原样返回；英文模式按精确表 → 模板 → 片段翻译 */
+function tt(text) {
+  const src = String(text === undefined || text === null ? '' : text);
+  if (UI_LANG !== 'en') return src;
+  if (!src) return src;
+
+  if (Object.prototype.hasOwnProperty.call(EN_TEXT, src)) return EN_TEXT[src];
+
+  for (let i = 0; i < EN_PATTERNS.length; i++) {
+    const re = EN_PATTERNS[i][0];
+    if (re.test(src)) {
+      const rep = EN_PATTERNS[i][1];
+      if (typeof rep === 'function') return rep(src.match(re));
+      return src.replace(re, rep);
+    }
+  }
+
+  // 没有整句命中：按最长短语逐段替换，避免遗留中文
+  let out = src;
+  let changed = false;
+  for (let i = 0; i < EN_FRAGMENTS_SORTED.length; i++) {
+    const from = EN_FRAGMENTS_SORTED[i][0];
+    if (out.indexOf(from) !== -1) {
+      out = out.split(from).join(EN_FRAGMENTS_SORTED[i][1]);
+      changed = true;
+    }
+  }
+  if (changed) return out;
+  return EN_TEXT[src] || src;
+}
+
+/* ---------- 自动翻译组件包装 ---------- */
+
+function wrapButtonComponent(btn) {
+  if (!btn || btn.__i18nWrapped) return btn;
+  btn.__i18nWrapped = true;
+  if (typeof btn.setButtonText === 'function') {
+    const orig = btn.setButtonText.bind(btn);
+    btn.setButtonText = function (text) {
+      orig(tt(text));
+      return btn;
+    };
+  }
+  if (typeof btn.setTooltip === 'function') {
+    const origTip = btn.setTooltip.bind(btn);
+    btn.setTooltip = function (text) {
+      origTip(tt(text));
+      return btn;
+    };
+  }
+  return btn;
+}
+
+function wrapTextComponent(text) {
+  if (!text || text.__i18nWrapped) return text;
+  text.__i18nWrapped = true;
+  if (typeof text.setPlaceholder === 'function') {
+    const orig = text.setPlaceholder.bind(text);
+    text.setPlaceholder = function (value) {
+      orig(tt(value));
+      return text;
+    };
+  }
+  return text;
+}
+
+function wrapDropdownComponent(dd) {
+  if (!dd || dd.__i18nWrapped) return dd;
+  dd.__i18nWrapped = true;
+  if (typeof dd.addOption === 'function') {
+    const orig = dd.addOption.bind(dd);
+    dd.addOption = function (value, display) {
+      orig(value, typeof display === 'string' ? tt(display) : display);
+      return dd;
+    };
+  }
+  return dd;
+}
+
+function wrapMenuItem(item) {
+  if (!item || item.__i18nWrapped) return item;
+  item.__i18nWrapped = true;
+  if (typeof item.setTitle === 'function') {
+    const orig = item.setTitle.bind(item);
+    item.setTitle = function (title) {
+      orig(tt(title));
+      return item;
+    };
+  }
+  return item;
+}
+
+class Setting extends BaseSetting {
+  setName(name) {
+    return super.setName(tt(name));
+  }
+  setDesc(desc) {
+    return super.setDesc(tt(desc));
+  }
+  addButton(cb) {
+    return super.addButton((btn) => {
+      wrapButtonComponent(btn);
+      return cb(btn);
+    });
+  }
+  addText(cb) {
+    return super.addText((text) => {
+      wrapTextComponent(text);
+      return cb(text);
+    });
+  }
+  addDropdown(cb) {
+    return super.addDropdown((dd) => {
+      wrapDropdownComponent(dd);
+      return cb(dd);
+    });
+  }
+}
+
+class Notice extends BaseNotice {
+  constructor(message, timeout) {
+    super(tt(message), timeout);
+    if (typeof this.setMessage === 'function' && !this.__i18nWrapped) {
+      this.__i18nWrapped = true;
+      const orig = this.setMessage.bind(this);
+      this.setMessage = (msg) => orig(tt(msg));
+    }
+  }
+}
+
+class Menu extends BaseMenu {
+  addItem(cb) {
+    const r = super.addItem((item) => {
+      wrapMenuItem(item);
+      return cb(item);
+    });
+    return r === undefined ? this : r;
+  }
+}
 
 /* =============================================================================
  * 一、配置区
@@ -37,6 +681,8 @@ const { Plugin, PluginSettingTab, Setting, Notice, Modal, Menu, MarkdownView, TF
  * ========================================================================== */
 
 const DEFAULT_SETTINGS = {
+  // 界面语言：'auto'（跟随 Obsidian）/ 'zh' / 'en'
+  language: 'auto',
   // 上传方式：'piclist'（本地服务）/ 's3'（S3 兼容存储）/ 'oss'（阿里云 OSS 原生）
   provider: 'piclist',
   // PicList 本地服务地址（默认端口 36677）
@@ -50,7 +696,11 @@ const DEFAULT_SETTINGS = {
     accessKeyId: '',
     secretAccessKey: '',
     accessMode: 'presigned', // 'presigned'（私有 + URL 签名）或 'public'（公共读）
+    signatureVersion: 'v4', // 'v4'（OSS4-HMAC-SHA256，推荐）或 'v1'（旧版兼容）
+    region: 'cn-hongkong', // V4 签名地域（如 cn-hangzhou / cn-hongkong）；标准 endpoint 会自动识别
     signHours: 24, // URL 签名有效期（小时）。短一点更安全，靠「渲染时签名」兜住体验
+    multipartThresholdMB: 8, // 超过该大小（MB）用分片上传；0 = 关闭分片
+    partSizeMB: 8, // 分片大小（MB），范围 1-512
     renderSign: true, // 渲染时重新签名：显示瞬间现签，笔记里存旧签名也不影响
     autoRefresh: true, // 自动续期：定时把已打开笔记里快过期的链接重签并写回
     publicBaseUrl: '', // 公共读时的前缀，留空则用 endpoint
@@ -241,6 +891,78 @@ function buildMarkup(kind, url, alt) {
  * Electron 32+ 已经移除了 File.path，必须用 webUtils.getPathForFile(file)。
  * 只有在桌面端（拖拽进来的文件）才有值，剪贴板里的 blob 拿不到。
  */
+/* ---------- 主密码加密（AES-GCM + PBKDF2-SHA256） ---------- */
+
+const PBKDF2_ITERATIONS = 210000;
+
+function base64ToBytes(b64) {
+  const bin = atob(String(b64 || ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function deriveMasterKey(password, saltBytes, iterations) {
+  const material = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(String(password || '')),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: saltBytes,
+      iterations: Number(iterations) || PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function encryptSecrets(secrets, key) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = new TextEncoder().encode(JSON.stringify(secrets));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, data));
+  return { iv: bytesToBase64(iv), ciphertext: bytesToBase64(ct) };
+}
+
+async function decryptSecrets(envelope, key) {
+  const iv = base64ToBytes(envelope.iv);
+  const ct = base64ToBytes(envelope.ciphertext);
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, key, ct);
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+function collectSecretPayload(settings) {
+  return {
+    oss: {
+      accessKeyId: (settings.oss && settings.oss.accessKeyId) || '',
+      secretAccessKey: (settings.oss && settings.oss.secretAccessKey) || '',
+    },
+    s3: {
+      accessKeyId: (settings.s3 && settings.s3.accessKeyId) || '',
+      secretAccessKey: (settings.s3 && settings.s3.secretAccessKey) || '',
+    },
+  };
+}
+
+function applySecretPayload(settings, payload) {
+  if (!payload) return;
+  if (payload.oss && settings.oss) {
+    settings.oss.accessKeyId = payload.oss.accessKeyId || '';
+    settings.oss.secretAccessKey = payload.oss.secretAccessKey || '';
+  }
+  if (payload.s3 && settings.s3) {
+    settings.s3.accessKeyId = payload.s3.accessKeyId || '';
+    settings.s3.secretAccessKey = payload.s3.secretAccessKey || '';
+  }
+}
+
 function getLocalPathOfFile(file) {
   try {
     if (file && typeof file.path === 'string' && file.path) return file.path;
@@ -619,15 +1341,139 @@ function ossUrl(cfg, key) {
  * V1 签名：Signature = base64(HMAC-SHA1(SK, VERB + "\n" + MD5 + "\n" + ContentType + "\n" + Date/Expires + "\n" + "/bucket/key"))
  * 注意：签名里不含 Host，所以同一个签名在默认域名和自定义域名下都有效。
  */
-async function ossSign(cfg, verb, contentType, dateOrExpires, key) {
+async function ossSign(cfg, verb, contentType, dateOrExpires, key, subresources) {
   const bucket = (cfg.bucket || '').trim();
   if (!bucket) throw new Error('未填写 Bucket');
   const ak = (cfg.accessKeyId || '').trim();
   const sk = (cfg.secretAccessKey || '').trim();
   if (!ak || !sk) throw new Error('未填写 AccessKey ID / Secret');
 
-  const stringToSign = verb + '\n\n' + (contentType || '') + '\n' + dateOrExpires + '\n/' + bucket + '/' + key;
+  let resource = '/' + bucket + '/' + key;
+  if (subresources) resource += '?' + subresources;
+  const stringToSign = verb + '\n\n' + (contentType || '') + '\n' + dateOrExpires + '\n' + resource;
   return { ak, signature: await hmacSha1Base64(sk, stringToSign) };
+}
+
+/* ---------- 阿里云 OSS V4 签名（OSS4-HMAC-SHA256） ---------- */
+
+const OSS_V4_MAX_EXPIRES = 604800; // V4 预签名最长 7 天
+
+function ossSignVersion(cfg) {
+  return (cfg.signatureVersion || 'v4') === 'v1' ? 'v1' : 'v4';
+}
+
+/** 取 V4 签名用的地域：标准 endpoint 自动识别，自定义域名用设置里的 Region */
+function ossRegion(cfg) {
+  try {
+    const host = new URL(ossBaseUrl(cfg)).hostname;
+    const m = /(?:^|\.)oss-([a-z0-9-]+)\.aliyuncs\.com$/i.exec(host);
+    if (m) return m[1];
+  } catch (e) {}
+  const region = (cfg.region || '').trim();
+  if (!region) throw new Error('未填写 OSS 地域（Region），V4 签名必填，例如 cn-hongkong');
+  return region;
+}
+
+/** 把 query 对象编码成排序后的规范查询串（空值只保留 key） */
+function canonicalQueryString(query) {
+  if (!query) return '';
+  const pairs = [];
+  const keys = Object.keys(query);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const v = query[k];
+    if (v === undefined) continue;
+    const ek = encodeRfc3986(k);
+    const ev = v === '' || v === null ? '' : encodeRfc3986(String(v));
+    pairs.push([ek, ev]);
+  }
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return pairs.map((p) => (p[1] === '' ? p[0] : p[0] + '=' + p[1])).join('&');
+}
+
+/** 规范请求 + 待签串 + 签名（纯计算，暴露给测试用） */
+async function ossV4Build(ak, sk, region, method, bucket, key, query, headers, datetime) {
+  const date = datetime.slice(0, 8);
+  const scope = date + '/' + region + '/oss/aliyun_v4_request';
+  const canonicalUri = '/' + bucket + '/' + encodeS3Path(key || '');
+  const canonicalQuery = canonicalQueryString(query);
+
+  const lower = {};
+  const hk = Object.keys(headers || {});
+  for (let i = 0; i < hk.length; i++) {
+    const k = hk[i].toLowerCase();
+    const v = String(headers[hk[i]]).trim();
+    if (v !== '') lower[k] = v;
+  }
+  const signedKeys = Object.keys(lower)
+    .filter((k) => k === 'content-type' || k === 'content-md5' || k.indexOf('x-oss-') === 0)
+    .sort();
+  const canonicalHeaders = signedKeys.map((k) => k + ':' + lower[k] + '\n').join('');
+  const canonicalRequest = [String(method).toUpperCase(), canonicalUri, canonicalQuery, canonicalHeaders, '', 'UNSIGNED-PAYLOAD'].join('\n');
+  const hashed = await sha256Hex(canonicalRequest);
+  const stringToSign = ['OSS4-HMAC-SHA256', datetime, scope, hashed].join('\n');
+
+  let kBytes = new TextEncoder().encode('aliyun_v4' + sk);
+  kBytes = await hmacSha256(kBytes, date);
+  kBytes = await hmacSha256(kBytes, region);
+  kBytes = await hmacSha256(kBytes, 'oss');
+  kBytes = await hmacSha256(kBytes, 'aliyun_v4_request');
+  const signature = toHex(await hmacSha256(kBytes, stringToSign));
+  return { signature: signature, scope: scope, date: date, canonicalRequest: canonicalRequest, stringToSign: stringToSign };
+}
+
+/** 生成 V4 预签名 URL（GET / PUT / 分片 PUT，支持附加 query） */
+async function ossV4SignedUrl(cfg, method, key, opts) {
+  opts = opts || {};
+  const bucket = (cfg.bucket || '').trim();
+  if (!bucket) throw new Error('未填写 Bucket');
+  const ak = (cfg.accessKeyId || '').trim();
+  const sk = (cfg.secretAccessKey || '').trim();
+  if (!ak || !sk) throw new Error('未填写 AccessKey ID / Secret');
+  const region = ossRegion(cfg);
+  const datetime = opts.datetime || amzDateString(new Date());
+  const date = datetime.slice(0, 8);
+  const scope = date + '/' + region + '/oss/aliyun_v4_request';
+  const expires = Math.max(1, Math.min(OSS_V4_MAX_EXPIRES, Math.floor(Number(opts.expiresSeconds) || 3600)));
+
+  const query = Object.assign({}, opts.query || {}, {
+    'x-oss-credential': ak + '/' + scope,
+    'x-oss-date': datetime,
+    'x-oss-expires': String(expires),
+    'x-oss-signature-version': 'OSS4-HMAC-SHA256',
+  });
+  const headers = {};
+  if (opts.contentType) headers['content-type'] = opts.contentType;
+
+  const built = await ossV4Build(ak, sk, region, method, bucket, key, query, headers, datetime);
+  query['x-oss-signature'] = built.signature;
+  return ossUrl(cfg, key) + '?' + canonicalQueryString(query);
+}
+
+/** V4 请求头鉴权（用于 List / Delete / 分片初始化等管理请求） */
+async function ossV4AuthHeaders(cfg, method, key, query, opts) {
+  opts = opts || {};
+  const bucket = (cfg.bucket || '').trim();
+  if (!bucket) throw new Error('未填写 Bucket');
+  const ak = (cfg.accessKeyId || '').trim();
+  const sk = (cfg.secretAccessKey || '').trim();
+  if (!ak || !sk) throw new Error('未填写 AccessKey ID / Secret');
+  const region = ossRegion(cfg);
+  const datetime = opts.datetime || amzDateString(new Date());
+
+  const signHeaders = Object.assign({}, opts.signHeaders || {});
+  signHeaders['x-oss-date'] = datetime;
+  signHeaders['x-oss-content-sha256'] = 'UNSIGNED-PAYLOAD';
+  if (opts.contentType) signHeaders['content-type'] = opts.contentType;
+
+  const built = await ossV4Build(ak, sk, region, method, bucket, key, query || {}, signHeaders, datetime);
+  const send = {
+    'x-oss-date': datetime,
+    'x-oss-content-sha256': 'UNSIGNED-PAYLOAD',
+    Authorization: 'OSS4-HMAC-SHA256 Credential=' + ak + '/' + built.scope + ',Signature=' + built.signature,
+  };
+  if (opts.contentType) send['Content-Type'] = opts.contentType;
+  return send;
 }
 
 function extractOssError(text) {
@@ -637,6 +1483,19 @@ function extractOssError(text) {
 }
 
 let ACTIVE_XHR = null; // 当前正在跑的 XHR，取消上传时用于 abort()
+
+function parseXhrHeaders(raw) {
+  const out = {};
+  if (!raw) return out;
+  const lines = String(raw).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const idx = lines[i].indexOf(':');
+    if (idx > 0) {
+      out[lines[i].slice(0, idx).trim().toLowerCase()] = lines[i].slice(idx + 1).trim();
+    }
+  }
+  return out;
+}
 
 /** XHR 上传：能拿到真实进度；失败时抛出 __fallback，交给 requestUrl 重试 */
 function xhrSend(method, url, headers, body, onProgress) {
@@ -654,7 +1513,7 @@ function xhrSend(method, url, headers, body, onProgress) {
 
     xhr.onload = () => {
       if (ACTIVE_XHR === xhr) ACTIVE_XHR = null;
-      resolve({ status: xhr.status, text: xhr.responseText || '' });
+      resolve({ status: xhr.status, text: xhr.responseText || '', headers: parseXhrHeaders(xhr.getAllResponseHeaders()) });
     };
     const fail = (message, cancelled) => {
       if (ACTIVE_XHR === xhr) ACTIVE_XHR = null;
@@ -666,10 +1525,24 @@ function xhrSend(method, url, headers, body, onProgress) {
     xhr.onerror = () => fail('XHR 网络错误（可能是 CORS 未配置）');
     xhr.ontimeout = () => fail('XHR 超时');
     xhr.onabort = () => fail('已取消上传', true);
-    xhr.onsuccess = null;
 
     xhr.send(body);
   });
+}
+
+/** 把附加 query 对象拼成 V1 签名要用的子资源串（按 key 排序，值不编码） */
+function buildV1Subresources(query) {
+  if (!query) return '';
+  return Object.keys(query)
+    .filter((k) => query[k] !== undefined)
+    .sort()
+    .map((k) => (query[k] === '' || query[k] === null ? k : k + '=' + query[k]))
+    .join('&');
+}
+
+function appendQuery(url, query) {
+  const qs = canonicalQueryString(query);
+  return qs ? url + '?' + qs : url;
 }
 
 /**
@@ -677,13 +1550,24 @@ function xhrSend(method, url, headers, body, onProgress) {
  * 为什么不用 Authorization + Date 头：Date 在浏览器的「禁止设置的请求头」名单里，
  * XHR 会静默丢掉它，OSS 就会报 `requires a valid Date`。改成 URL 签名后，
  * 请求只需要 Content-Type，XHR 才能正常上传并给出进度。
+ * query 用于分片上传：{ partNumber: '1', uploadId: '...' }
  */
-async function ossPresignPut(cfg, key, contentType, expiresSeconds) {
+async function ossPresignPut(cfg, key, contentType, expiresSeconds, query) {
+  const extra = query && Object.keys(query).length ? query : null;
+  if (ossSignVersion(cfg) === 'v4') {
+    const sec = Math.min(OSS_V4_MAX_EXPIRES, Math.max(60, expiresSeconds || 3600));
+    return ossV4SignedUrl(cfg, 'PUT', key, { expiresSeconds: sec, contentType: contentType, query: extra });
+  }
+
   const expires = Math.floor(Date.now() / 1000) + Math.max(60, expiresSeconds || 3600);
-  const { ak, signature } = await ossSign(cfg, 'PUT', contentType, String(expires), key);
+  const sub = buildV1Subresources(extra);
+  const { ak, signature } = await ossSign(cfg, 'PUT', contentType, String(expires), key, sub || undefined);
+  const base = ossUrl(cfg, key);
+  const qs = extra ? canonicalQueryString(extra) + '&' : '';
   return (
-    ossUrl(cfg, key) +
-    '?OSSAccessKeyId=' + encodeURIComponent(ak) +
+    base +
+    '?' + qs +
+    'OSSAccessKeyId=' + encodeURIComponent(ak) +
     '&Expires=' + expires +
     '&Signature=' + encodeURIComponent(signature)
   );
@@ -714,9 +1598,14 @@ async function ossPut(cfg, body, key, contentType, onProgress) {
   }
 }
 
-/** 生成 OSS URL 签名链接（有效期按小时，默认 24 小时） */
+/** 生成 OSS URL 签名链接（有效期按小时，默认 24 小时；V4 自动封顶 7 天） */
 async function ossPresign(cfg, key) {
   const hours = Number(cfg.signHours) || 24;
+  const seconds = Math.max(3600, Math.floor(hours) * 3600);
+  if (ossSignVersion(cfg) === 'v4') {
+    return ossV4SignedUrl(cfg, 'GET', key, { expiresSeconds: Math.min(OSS_V4_MAX_EXPIRES, seconds) });
+  }
+
   const expires = Math.floor(Date.now() / 1000) + Math.max(1, Math.floor(hours)) * 3600;
   const { ak, signature } = await ossSign(cfg, 'GET', '', String(expires), key);
 
@@ -739,11 +1628,23 @@ function extractOssKey(urlString) {
   return decodeURIComponent(url.pathname.replace(/^\/+/, ''));
 }
 
-/** 从链接里读 Expires（秒时间戳），读不到返回 0 */
+/** 把 OSS 的 20261219T020207Z 转成秒时间戳 */
+function parseOssDateTime(value) {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(String(value || ''));
+  if (!m) return 0;
+  return Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6])) / 1000);
+}
+
+/** 从链接里读过期时间（V1 的 Expires 或 V4 的 x-oss-date + x-oss-expires），读不到返回 0 */
 function parseExpires(urlString) {
   try {
-    const v = new URL(urlString).searchParams.get('Expires');
-    return v ? Number(v) || 0 : 0;
+    const params = new URL(urlString).searchParams;
+    const v1 = params.get('Expires');
+    if (v1) return Number(v1) || 0;
+    const ossDate = params.get('x-oss-date');
+    const ossExpires = params.get('x-oss-expires');
+    if (ossDate && ossExpires) return parseOssDateTime(ossDate) + (Number(ossExpires) || 0);
+    return 0;
   } catch (e) {
     return 0;
   }
@@ -758,6 +1659,76 @@ async function uploadToOss(cfg, file, fileName, onProgress) {
   return ossPresign(cfg, key);
 }
 
+/* ---------- OSS 分片上传（大文件 / 断点续传） ---------- */
+
+const OSS_MULTIPART_MAX_PARTS = 10000;
+
+function shouldUseOssMultipart(cfg, file) {
+  const threshold = Number(cfg.multipartThresholdMB);
+  if (!(threshold > 0)) return false;
+  if (!file || !file.size) return false;
+  return file.size >= threshold * 1024 * 1024;
+}
+
+/** 算分片大小：按设置（MB），并保证总片数不超过 10000 */
+function ossMultipartPartSize(cfg, totalSize) {
+  let mb = Math.floor(Number(cfg.partSizeMB) || 8);
+  mb = Math.max(1, Math.min(512, mb));
+  let size = mb * 1024 * 1024;
+  while (Math.ceil(totalSize / size) > OSS_MULTIPART_MAX_PARTS && size < 5 * 1024 * 1024 * 1024) {
+    size *= 2;
+  }
+  return size;
+}
+
+function xmlEscapeText(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function quoteEtag(etag) {
+  const v = String(etag || '').trim();
+  if (!v) throw new Error('缺少分片 ETag');
+  if (v.charAt(0) === '"' && v.charAt(v.length - 1) === '"') return v;
+  return '"' + v + '"';
+}
+
+function xmlEscapeContent(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function buildCompleteMultipartXml(totalParts, partsByNumber) {
+  let xml = '<CompleteMultipartUpload>';
+  for (let n = 1; n <= totalParts; n++) {
+    xml += '<Part><PartNumber>' + n + '</PartNumber><ETag>' + xmlEscapeContent(quoteEtag(partsByNumber[String(n)])) + '</ETag></Part>';
+  }
+  xml += '</CompleteMultipartUpload>';
+  return xml;
+}
+
+/** 列举某个 uploadId 已上传的分片（返回 { '1': etag, ... }），用于补拿 ETag */
+async function ossListParts(cfg, key, uploadId) {
+  const res = await ossRequest(cfg, 'GET', key, { uploadId: uploadId }, { subresources: ['uploadId'] });
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error('列举分片失败（HTTP ' + res.status + '）' + extractOssError(res.text));
+  }
+  const out = {};
+  const blocks = (res.text || '').match(/<Part>[\s\S]*?<\/Part>/g) || [];
+  for (const block of blocks) {
+    const num = (/<PartNumber>(\d+)<\/PartNumber>/.exec(block) || [])[1];
+    const etag = (/<ETag>([\s\S]*?)<\/ETag>/.exec(block) || [])[1];
+    if (num && etag) out[num] = decodeXmlEntities(etag).trim();
+  }
+  return out;
+}
+
 /* ---------- OSS 其他操作：列举 / 删除 / 旋转 ---------- */
 
 function decodeXmlEntities(s) {
@@ -770,35 +1741,53 @@ function decodeXmlEntities(s) {
 }
 
 /**
- * 通用 OSS V1 请求（用于 ListObjects / DeleteObject）。
- * key 为空表示桶级操作（规范资源为 /bucket/）。
+ * 通用 OSS 管理请求（用于 ListObjects / DeleteObject / 分片初始化·合并·取消）。
+ * key 为空表示桶级操作。query 是对象（字符串值）；opts.subresources 是 V1 签名要拼进
+ * 规范资源里的子资源 key 列表（如 ['uploads'] / ['uploadId']）。
  */
-async function ossRequest(cfg, method, key, query) {
+async function ossRequest(cfg, method, key, query, opts) {
+  opts = opts || {};
   const base = ossBaseUrl(cfg);
   const bucket = (cfg.bucket || '').trim();
   if (!bucket) throw new Error('未填写 Bucket');
+
+  const q = query || {};
+  const cleanKey = String(key || '').replace(/^\/+/, '');
+  let url = base + '/';
+  if (cleanKey) url += encodeS3Path(cleanKey);
+  const qs = canonicalQueryString(q);
+  if (qs) url += '?' + qs;
+
+  const body = opts.body;
+  if (ossSignVersion(cfg) === 'v4') {
+    const headers = await ossV4AuthHeaders(cfg, method, cleanKey, q, {
+      contentType: opts.contentType,
+    });
+    return requestUrl({ url: url, method: method, headers: headers, body: body, throw: false });
+  }
+
   const ak = (cfg.accessKeyId || '').trim();
   const sk = (cfg.secretAccessKey || '').trim();
   if (!ak || !sk) throw new Error('未填写 AccessKey ID / Secret');
 
   const date = new Date().toUTCString();
-  const resource = key ? '/' + bucket + '/' + key : '/' + bucket + '/';
-  const stringToSign = method + '\n\n\n' + date + '\n' + resource;
+  let resource = cleanKey ? '/' + bucket + '/' + cleanKey : '/' + bucket + '/';
+  const subs = (opts.subresources || []).filter((k) => q[k] !== undefined);
+  if (subs.length) {
+    const subKeys = subs.slice().sort();
+    resource += '?' + subKeys.map((k) => (q[k] === '' || q[k] === null ? k : k + '=' + q[k])).join('&');
+  }
+  const contentType = opts.contentType || '';
+  const stringToSign = method + '\n\n' + contentType + '\n' + date + '\n' + resource;
   const signature = await hmacSha1Base64(sk, stringToSign);
 
-  let url = base + '/';
-  if (key) url += encodeS3Path(key);
-  if (query) url += '?' + query;
+  const headers = {
+    Date: date,
+    Authorization: 'OSS ' + ak + ':' + signature,
+  };
+  if (contentType) headers['Content-Type'] = contentType;
 
-  return requestUrl({
-    url: url,
-    method: method,
-    headers: {
-      Date: date,
-      Authorization: 'OSS ' + ak + ':' + signature,
-    },
-    throw: false,
-  });
+  return requestUrl({ url: url, method: method, headers: headers, body: body, throw: false });
 }
 
 /** 列出桶内全部对象（自动翻页，最多 50 页 × 1000） */
@@ -807,10 +1796,9 @@ async function ossListAll(cfg) {
   let marker = '';
 
   for (let page = 0; page < 50; page++) {
-    const params = ['max-keys=1000'];
-    if (marker) params.push('marker=' + encodeURIComponent(marker));
-
-    const res = await ossRequest(cfg, 'GET', '', params.join('&'));
+    const query = { 'max-keys': '1000' };
+    if (marker) query.marker = marker;
+    const res = await ossRequest(cfg, 'GET', '', query);
     if (res.status !== 200) {
       throw new Error('列举对象失败（HTTP ' + res.status + '）' + extractOssError(res.text));
     }
@@ -869,6 +1857,7 @@ async function rotateBlob(blob, degrees) {
 class MultimediaAutoUploadPlugin extends Plugin {
   async onload() {
     await this.loadSettings();
+    UI_LANG = detectUiLanguage(this.settings.language);
 
     // editor-paste / editor-drop 是 Obsidian 官方事件：
     // 事件回调里 evt.preventDefault() 就能阻止 Obsidian 的默认处理
@@ -886,7 +1875,8 @@ class MultimediaAutoUploadPlugin extends Plugin {
     );
 
     // 注册设置面板：这样「设置 → 第三方插件」左侧才会出现本插件的入口
-    this.addSettingTab(new MultimediaSettingTab(this.app, this));
+    this._settingTab = new MultimediaSettingTab(this.app, this);
+    this.addSettingTab(this._settingTab);
 
     // ---- C：渲染时重新签名 ----
     // 笔记里存的签名可能已经过期，但每次显示时都会现签一个 24 小时的新地址，
@@ -925,14 +1915,14 @@ class MultimediaAutoUploadPlugin extends Plugin {
     } catch (e) {}
 
     // ---- 本地附件一键上云 ----
-    this.addCommand({
+    this.addLocalizedCommand({
       id: 'upload-local-attachments-note',
       name: '上传当前笔记的本地附件到云端',
       editorCallback: (editor) => {
         this.uploadLocalAttachmentsInEditor(editor);
       },
     });
-    this.addCommand({
+    this.addLocalizedCommand({
       id: 'upload-local-attachments-vault',
       name: '上传整个仓库的本地附件到云端',
       callback: () => {
@@ -941,7 +1931,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
     });
 
     // 私有桶（预签名链接）会过期，提供一个命令一次性续期当前笔记里的链接
-    this.addCommand({
+    this.addLocalizedCommand({
       id: 'refresh-presigned-links',
       name: '重新签发私有链接（当前笔记）',
       editorCallback: (editor) => {
@@ -950,7 +1940,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
     });
 
     // 把旧的图床链接（如雨云）换成 OSS 链接，需要先在设置里填「旧图床前缀」
-    this.addCommand({
+    this.addLocalizedCommand({
       id: 'rewrite-legacy-links',
       name: '替换旧图床链接（当前笔记）',
       editorCallback: (editor) => {
@@ -958,7 +1948,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
       },
     });
 
-    this.addCommand({
+    this.addLocalizedCommand({
       id: 'rewrite-legacy-links-vault',
       name: '替换整个仓库的旧图床链接',
       callback: () => {
@@ -967,7 +1957,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
     });
 
     // 批量旋转当前笔记里的 OSS 图片
-    this.addCommand({
+    this.addLocalizedCommand({
       id: 'batch-rotate-images',
       name: '批量旋转当前笔记的图片',
       callback: () => {
@@ -976,7 +1966,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
     });
 
     // 对比桶内对象与笔记引用，清理没人引用的对象
-    this.addCommand({
+    this.addLocalizedCommand({
       id: 'cleanup-orphan-objects',
       name: '清理云端未被引用的对象（死链）',
       callback: () => {
@@ -985,16 +1975,45 @@ class MultimediaAutoUploadPlugin extends Plugin {
     });
 
     // 全仓库：把已过期或 24 小时内过期的签名链接批量重签
-    this.addCommand({
+    this.addLocalizedCommand({
       id: 'refresh-expiring-links-vault',
       name: '刷新整个仓库即将过期的链接',
       callback: () => {
         this.refreshExpiringLinksInVault();
       },
     });
+
+    // 主密码锁定 / 解锁
+    this.addLocalizedCommand({
+      id: 'master-password-lock',
+      name: '锁定主密码（清除内存中的密钥）',
+      callback: () => this.lockMasterPassword(),
+    });
+    this.addLocalizedCommand({
+      id: 'master-password-unlock',
+      name: '解锁主密码',
+      callback: () => this.openUnlockModal(),
+    });
+    this.addLocalizedCommand({
+      id: 'multipart-cleanup',
+      name: '清理未完成的分片上传',
+      callback: () => this.cleanupUnfinishedMultipart(),
+    });
+
+    // 启动时如果密钥已加密，弹窗要求输入主密码解锁
+    if (this.settings._encryption) {
+      this.app.workspace.onLayoutReady(() => {
+        if (this.isLocked()) this.openUnlockModal();
+      });
+    }
   }
 
-  /* ------------------------- 设置读写 ------------------------- */
+  addLocalizedCommand(cmd) {
+    if (cmd && typeof cmd.name === 'string') cmd.name = tt(cmd.name);
+    this.addCommand(cmd);
+  }
+
+  /* ------------------------- 设置读写 / 主密码加密 ------------------------- */
 
   async loadSettings() {
     const data = (await this.loadData()) || {};
@@ -1002,16 +2021,268 @@ class MultimediaAutoUploadPlugin extends Plugin {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
     this.settings.s3 = Object.assign({}, DEFAULT_SETTINGS.s3, data.s3 || {});
     this.settings.oss = Object.assign({}, DEFAULT_SETTINGS.oss, data.oss || {});
+    this.settings._multipart = data._multipart && typeof data._multipart === 'object' ? data._multipart : {};
+    this.settings._encryption = data._encryption || null;
+    this._masterKey = null;
+    this._masterPassword = '';
+    if (this.settings._encryption) {
+      // 加密字段只存在密文里，内存先留空，解锁后再填回
+      this.settings.oss.accessKeyId = '';
+      this.settings.oss.secretAccessKey = '';
+      this.settings.s3.accessKeyId = '';
+      this.settings.s3.secretAccessKey = '';
+    }
+  }
+
+  /** 是否已设置主密码且当前处于锁定状态 */
+  isLocked() {
+    return !!(this.settings && this.settings._encryption && !this._masterKey);
+  }
+
+  hasEncryption() {
+    return !!(this.settings && this.settings._encryption);
+  }
+
+  clearSecretFieldsInMemory() {
+    if (!this.settings) return;
+    if (this.settings.oss) {
+      this.settings.oss.accessKeyId = '';
+      this.settings.oss.secretAccessKey = '';
+    }
+    if (this.settings.s3) {
+      this.settings.s3.accessKeyId = '';
+      this.settings.s3.secretAccessKey = '';
+    }
+  }
+
+  /** 写入 data.json：有主密码时把 AK/SK 加密，明文不落盘 */
+  async persistData() {
+    const data = JSON.parse(JSON.stringify(this.settings));
+    if (this.settings._encryption) {
+      if (this._masterKey) {
+        const enc = await encryptSecrets(collectSecretPayload(this.settings), this._masterKey);
+        const envelope = Object.assign({}, this.settings._encryption, { iv: enc.iv, ciphertext: enc.ciphertext });
+        data._encryption = envelope;
+        this.settings._encryption = envelope;
+      } else {
+        // 锁定状态：保留原密文，绝不把空字符串当成密钥覆盖
+        data._encryption = this.settings._encryption;
+      }
+      // 明文 AK/SK 永不落盘
+      if (data.oss) {
+        delete data.oss.accessKeyId;
+        delete data.oss.secretAccessKey;
+      }
+      if (data.s3) {
+        delete data.s3.accessKeyId;
+        delete data.s3.secretAccessKey;
+      }
+    } else {
+      delete data._encryption;
+    }
+    await this.saveData(data);
   }
 
   async saveSettings() {
-    await this.saveData(this.settings);
+    await this.persistData();
     // 配置变了（域名/密钥/有效期），之前缓存的签名作废
     if (this._signCache) this._signCache.clear();
   }
 
+  /** 设置主密码（首次启用或修改密码） */
+  async setMasterPassword(password, isChange) {
+    const pwd = String(password || '');
+    if (pwd.length < 4) throw new Error('主密码至少 4 位');
+    if (isChange && this.isLocked()) throw new Error('请先解锁当前主密码');
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iterations = PBKDF2_ITERATIONS;
+    const key = await deriveMasterKey(pwd, salt, iterations);
+    const enc = await encryptSecrets(collectSecretPayload(this.settings), key);
+    this._masterKey = key;
+    this._masterPassword = pwd;
+    this.settings._encryption = {
+      version: 1,
+      algorithm: 'AES-GCM',
+      kdf: 'PBKDF2-SHA256',
+      iterations: iterations,
+      salt: bytesToBase64(salt),
+      iv: enc.iv,
+      ciphertext: enc.ciphertext,
+    };
+    await this.persistData();
+    if (this._signCache) this._signCache.clear();
+  }
+
+  /** 用主密码解锁，成功返回 true；密码错误返回 false */
+  async tryUnlock(password) {
+    if (!this.settings._encryption) return true;
+    const env = this.settings._encryption;
+    const key = await deriveMasterKey(password, base64ToBytes(env.salt), env.iterations);
+    const payload = await decryptSecrets(env, key);
+    applySecretPayload(this.settings, payload);
+    this._masterKey = key;
+    this._masterPassword = String(password || '');
+    if (this._signCache) this._signCache.clear();
+    return true;
+  }
+
+  /** 立即锁定：清空内存中的密钥与明文 AK/SK（data.json 仍保留密文） */
+  lockMasterPassword() {
+    if (!this.settings._encryption) {
+      new Notice('尚未设置主密码');
+      return;
+    }
+    this._masterKey = null;
+    this._masterPassword = '';
+    this.clearSecretFieldsInMemory();
+    if (this._signCache) this._signCache.clear();
+    new Notice('已锁定主密码');
+  }
+
+  /** 移除加密：要求当前已解锁，明文写回 data.json */
+  async disableEncryption() {
+    if (!this.settings._encryption) return;
+    if (this.isLocked()) throw new Error('请先解锁');
+    this.settings._encryption = null;
+    this._masterKey = null;
+    this._masterPassword = '';
+    await this.persistData();
+    new Notice('已移除主密码加密（密钥将以明文保存在 data.json）');
+  }
+
+  isLockedNotice() {
+    if (!this.isLocked()) return false;
+    new Notice('已锁定：请先在插件设置里输入主密码解锁，或运行命令「解锁主密码」');
+    return true;
+  }
+
+  openUnlockModal() {
+    if (!this.settings._encryption) {
+      new Notice('尚未设置主密码');
+      return;
+    }
+    if (!this.isLocked()) {
+      new Notice('已经解锁');
+      return;
+    }
+    const self = this;
+    new MasterPasswordModal(this.app, {
+      title: '解锁主密码',
+      desc: '请输入主密码以解密 AccessKey（AK/SK）。',
+      submitText: '解锁',
+      requireConfirm: false,
+      onSubmit: async (pwd) => {
+        await self.tryUnlock(pwd);
+        new Notice('已解锁');
+        self.refreshSettingTab();
+        self.refreshOpenNotes();
+      },
+    }).open();
+  }
+
+  openSetMasterPassword(isChange) {
+    if (this.isLocked()) {
+      new Notice('请先解锁当前主密码');
+      this.openUnlockModal();
+      return;
+    }
+    const self = this;
+    new MasterPasswordModal(this.app, {
+      title: isChange ? '修改主密码' : '设置主密码',
+      desc: '设置后 AccessKey ID / Secret 会加密保存到 data.json；每次启动 Obsidian 需要输入主密码解锁。忘记密码无法找回。',
+      submitText: isChange ? '修改并加密' : '加密保存',
+      requireConfirm: true,
+      onSubmit: async (pwd) => {
+        await self.setMasterPassword(pwd, isChange);
+        new Notice(isChange ? '已修改主密码' : '已启用主密码加密');
+        self.refreshSettingTab();
+      },
+    }).open();
+  }
+
+  openDisableEncryption() {
+    if (!this.hasEncryption()) return;
+    if (this.isLocked()) {
+      new Notice('请先解锁再移除主密码');
+      this.openUnlockModal();
+      return;
+    }
+    const self = this;
+    new ConfirmModal(
+      this.app,
+      '移除主密码加密',
+      ['移除后 AccessKey ID / Secret 会以明文保存在插件目录的 data.json。', '确定要移除吗？'],
+      async () => {
+        try {
+          await self.disableEncryption();
+          self.refreshSettingTab();
+        } catch (err) {
+          new Notice('移除失败：' + ((err && err.message) || err));
+        }
+      },
+      '移除加密'
+    ).open();
+  }
+
+  refreshSettingTab() {
+    try {
+      const tab = this._settingTab;
+      if (tab && tab.containerEl && tab.containerEl.isConnected && typeof tab.display === 'function') {
+        tab.display();
+        return;
+      }
+      const legacy = this.app.setting && this.app.setting.pluginTabs
+        ? this.app.setting.pluginTabs.find((t) => t.plugin === this)
+        : null;
+      if (legacy && typeof legacy.display === 'function') legacy.display();
+    } catch (e) {}
+  }
+
+  /** 清理未完成的分片上传：尝试 AbortMultipartUpload 并删除本地断点记录 */
+  async cleanupUnfinishedMultipart() {
+    if (this.settings.provider !== 'oss') {
+      new Notice('仅 OSS 上传方式可用');
+      return;
+    }
+    if (this.isLockedNotice()) return;
+    const map = this.settings._multipart || {};
+    const keys = Object.keys(map);
+    if (!keys.length) {
+      new Notice('没有未完成的分片上传');
+      return;
+    }
+    const notice = new Notice('正在取消未完成的分片上传…', 0);
+    let ok = 0;
+    let fail = 0;
+    try {
+      for (let i = 0; i < keys.length; i++) {
+        const st = map[keys[i]];
+        notice.setMessage('取消 (' + (i + 1) + '/' + keys.length + ')：' + (st && st.key ? st.key : ''));
+        try {
+          if (st && st.key && st.uploadId) {
+            const res = await ossRequest(this.settings.oss, 'DELETE', st.key, { uploadId: st.uploadId }, { subresources: ['uploadId'] });
+            if (res.status >= 200 && res.status < 300 || res.status === 404) ok += 1;
+            else fail += 1;
+          } else {
+            ok += 1;
+          }
+          delete this.settings._multipart[keys[i]];
+        } catch (err) {
+          fail += 1;
+          console.error('[multimedia-auto-upload] 取消失败：', err);
+        }
+      }
+      await this.persistData();
+    } finally {
+      notice.hide();
+    }
+    new Notice('已清理分片断点：成功 ' + ok + ' 个' + (fail ? '，失败 ' + fail + ' 个' : ''));
+  }
+
   onunload() {
     // 事件都通过 registerEvent 注册，Obsidian 会自动解绑
+    this._masterKey = null;
+    this._masterPassword = '';
   }
 
   /* ------------------------- 事件拦截 ------------------------- */
@@ -1019,6 +2290,10 @@ class MultimediaAutoUploadPlugin extends Plugin {
   /** 粘贴：剪贴板里是图片 / 音视频时接管 */
   onEditorPaste(evt, editor, view) {
     if (evt.defaultPrevented) return; // 已被其它插件处理，放行
+    if (this.isLocked()) {
+      this.isLockedNotice();
+      return; // 不 preventDefault，让 Obsidian 按默认保存到本地
+    }
 
     const files = collectFiles(evt.clipboardData);
     const media = this.pickMediaFiles(files);
@@ -1038,6 +2313,10 @@ class MultimediaAutoUploadPlugin extends Plugin {
     if (evt.defaultPrevented) return;
     // Ctrl（macOS 上 Cmd）拖拽 = 明确要求本地保存，不上传
     if (evt.ctrlKey || evt.metaKey) return;
+    if (this.isLocked()) {
+      this.isLockedNotice();
+      return;
+    }
 
     const files = collectFiles(evt.dataTransfer);
     const media = this.pickMediaFiles(files);
@@ -1150,7 +2429,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
     // 取消按钮（notice.noticeEl 是可点击的通知容器）
     try {
-      const btn = notice.noticeEl.createEl('button', { text: '取消' });
+      const btn = notice.noticeEl.createEl('button', { text: tt('取消') });
       btn.style.marginLeft = '8px';
       btn.addEventListener('click', (e) => {
         e.preventDefault();
@@ -1213,7 +2492,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
           }
 
           // 按当前 provider 上传（PicList / S3 / 阿里云 OSS）
-          url = await this.uploadFile(sendFile, sendName, onProgress);
+          url = await this.uploadFile(sendFile, sendName, onProgress, task.file);
         } catch (err) {
           lastError = err;
           if (err && err.__cancelled) {
@@ -1365,6 +2644,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
     if (this.settings.oss.backupOriginal === false) return false;
     if (!buffer) return false;
     try {
+      if (this.isLocked()) return false;
       const cleanKey = String(key || '').replace(/^\/+/, '');
       if (!cleanKey) return false;
       const backupKey = '_originals/' + cleanKey;
@@ -1457,7 +2737,8 @@ class MultimediaAutoUploadPlugin extends Plugin {
   async uploadLocalFileToOss(file) {
     const buf = await this.app.vault.readBinary(file);
     const type = this.mimeForKey(file.name) || 'application/octet-stream';
-    const fileLike = new File([buf], file.name, { type: type });
+    const lastModified = (file.stat && Number(file.stat.mtime)) || 0;
+    const fileLike = new File([buf], file.name, { type: type, lastModified: lastModified });
     const genName = makeFileName(fileLike, 0);
     // 同样应用上传前图片预处理（压缩 / WebP / 去 EXIF）
     let sendFile = fileLike;
@@ -1469,11 +2750,12 @@ class MultimediaAutoUploadPlugin extends Plugin {
     } catch (prepErr) {
       console.error('[multimedia-auto-upload] 图片预处理失败，按原图上传：', prepErr);
     }
-    return await uploadToOss(this.settings.oss, sendFile, sendName, null);
+    return await this.uploadOssFile(sendFile, sendName, null, fileLike);
   }
 
   /** 当前笔记：把本地媒体附件上传并替换链接 */
   async uploadLocalAttachmentsInEditor(editor) {
+    if (this.isLockedNotice()) return;
     if (this.settings.provider !== 'oss') {
       new Notice('仅 OSS 上传方式可用');
       return;
@@ -1539,6 +2821,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   /** 整个仓库：先扫描统计，确认后上传并替换 */
   async uploadLocalAttachmentsInVault() {
+    if (this.isLockedNotice()) return;
     if (this.settings.provider !== 'oss') {
       new Notice('仅 OSS 上传方式可用');
       return;
@@ -1687,9 +2970,9 @@ class MultimediaAutoUploadPlugin extends Plugin {
   /* ------------------------- 上传分发 ------------------------- */
 
   /** 按当前 provider 上传，返回可直接写进笔记的链接；onProgress 用于进度条 */
-  async uploadFile(file, fileName, onProgress) {
+  async uploadFile(file, fileName, onProgress, metaFile) {
     if (this.settings.provider === 'oss') {
-      return uploadToOss(this.settings.oss, file, fileName, onProgress);
+      return this.uploadOssFile(file, fileName, onProgress, metaFile);
     }
     if (this.settings.provider === 's3') {
       return uploadToS3(this.settings.s3, file, fileName);
@@ -1697,11 +2980,221 @@ class MultimediaAutoUploadPlugin extends Plugin {
     return uploadOneFile(file, fileName, this.settings.uploadUrl);
   }
 
+  /* ------------------------- OSS 分片上传 / 断点续传 ------------------------- */
+
+  /** 分片续传状态的 key：文件名 + 大小 + 修改时间 */
+  multipartResumeKey(fileName, file, metaFile) {
+    const lm = (metaFile && Number(metaFile.lastModified)) || (file && Number(file.lastModified)) || 0;
+    return fileName + '|' + (file && file.size ? file.size : 0) + '|' + lm;
+  }
+
+  /** 持久化分片状态（state 传 null 表示删除）。只保留最近 20 个未完成记录 */
+  async saveMultipartState(resumeKey, state) {
+    if (!this.settings._multipart || typeof this.settings._multipart !== 'object') {
+      this.settings._multipart = {};
+    }
+    if (state) {
+      this.settings._multipart[resumeKey] = state;
+      const keys = Object.keys(this.settings._multipart);
+      if (keys.length > 20) {
+        keys.sort((a, b) => (this.settings._multipart[a].createdAt || 0) - (this.settings._multipart[b].createdAt || 0));
+        while (keys.length > 20) {
+          delete this.settings._multipart[keys.shift()];
+        }
+      }
+    } else {
+      delete this.settings._multipart[resumeKey];
+    }
+    try {
+      await this.persistData();
+    } catch (err) {
+      console.error('[multimedia-auto-upload] 保存分片状态失败：', err);
+    }
+  }
+
+  /** OSS 上传入口：超过阈值走分片（支持断点续传），否则整文件 PUT */
+  async uploadOssFile(file, fileName, onProgress, metaFile) {
+    const cfg = this.settings.oss;
+    if (!shouldUseOssMultipart(cfg, file)) {
+      return uploadToOss(cfg, file, fileName, onProgress);
+    }
+    return this.uploadOssMultipart(file, fileName, onProgress, metaFile);
+  }
+
+  async uploadOssMultipart(file, fileName, onProgress, metaFile) {
+    const resumeKey = this.multipartResumeKey(fileName, file, metaFile);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const existing = this.settings._multipart ? this.settings._multipart[resumeKey] : null;
+      try {
+        return await this.runOssMultipart(file, fileName, resumeKey, existing, onProgress);
+      } catch (err) {
+        const noSuch = err && err.__noSuchUpload;
+        if (noSuch && attempt === 0 && !this._uploadCancelRequested) {
+          await this.saveMultipartState(resumeKey, null);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error('分片上传失败');
+  }
+
+  async runOssMultipart(file, fileName, resumeKey, existing, onProgress) {
+    const cfg = this.settings.oss;
+    const type = file.type || 'application/octet-stream';
+    const size = file.size;
+    let state = existing && existing.uploadId && existing.key && existing.size === size ? existing : null;
+
+    if (!state) {
+      const key = ossObjectKey(cfg, fileName);
+      const partSize = ossMultipartPartSize(cfg, size);
+      const init = await ossRequest(
+        cfg,
+        'POST',
+        key,
+        { uploads: '' },
+        { contentType: type, subresources: ['uploads'] }
+      );
+      if (init.status < 200 || init.status >= 300) {
+        throw new Error('初始化分片上传失败（HTTP ' + init.status + '）' + extractOssError(init.text));
+      }
+      const m = /<UploadId>([\s\S]*?)<\/UploadId>/.exec(init.text || '');
+      const uploadId = m ? decodeXmlEntities(m[1]).trim() : '';
+      if (!uploadId) throw new Error('初始化分片上传失败：未返回 UploadId');
+      state = { key: key, uploadId: uploadId, size: size, partSize: partSize, parts: {}, createdAt: Date.now() };
+      await this.saveMultipartState(resumeKey, state);
+    }
+    if (!state.parts || typeof state.parts !== 'object') state.parts = {};
+    if (!state.partSize) state.partSize = ossMultipartPartSize(cfg, size);
+
+    const partSize = state.partSize;
+    const totalParts = Math.ceil(size / partSize);
+
+    // 断点续传：跳过已经上传完成的分片
+    const doneBytes = () => {
+      let bytes = 0;
+      for (let n = 1; n <= totalParts; n++) {
+        if (state.parts[String(n)]) {
+          bytes += Math.min(partSize, Math.max(0, size - (n - 1) * partSize));
+        }
+      }
+      return bytes;
+    };
+    if (onProgress) onProgress(size ? Math.min(1, doneBytes() / size) : 0);
+
+    for (let n = 1; n <= totalParts; n++) {
+      if (this._uploadCancelRequested) {
+        const e = new Error('已取消上传');
+        e.__cancelled = true;
+        throw e;
+      }
+      if (state.parts[String(n)]) continue;
+
+      const start = (n - 1) * partSize;
+      const end = Math.min(size, start + partSize);
+      const buf = await file.slice(start, end).arrayBuffer();
+      const url = await ossPresignPut(cfg, state.key, type, 6 * 3600, {
+        partNumber: String(n),
+        uploadId: state.uploadId,
+      });
+
+      let res = null;
+      let fallback = false;
+      if (typeof XMLHttpRequest !== 'undefined') {
+        try {
+          res = await xhrSend('PUT', url, { 'Content-Type': type }, buf, (ratio) => {
+            if (onProgress) onProgress((start + ratio * (end - start)) / size);
+          });
+          if (res.status < 200 || res.status >= 300) {
+            const e = new Error('分片 ' + n + '/' + totalParts + ' 上传失败（HTTP ' + res.status + '）' + extractOssError(res.text));
+            if (res.status === 404 || /NoSuchUpload/i.test(res.text || '')) e.__noSuchUpload = true;
+            throw e;
+          }
+        } catch (xhrErr) {
+          if (!xhrErr || !xhrErr.__fallback) throw xhrErr;
+          fallback = true;
+        }
+      }
+
+      if (fallback || !res) {
+        const rr = await requestUrl({
+          url: url,
+          method: 'PUT',
+          headers: { 'Content-Type': type },
+          body: buf,
+          throw: false,
+        });
+        if (rr.status < 200 || rr.status >= 300) {
+          const e = new Error('分片 ' + n + '/' + totalParts + ' 上传失败（HTTP ' + rr.status + '）' + extractOssError(rr.text));
+          if (rr.status === 404 || /NoSuchUpload/i.test(rr.text || '')) e.__noSuchUpload = true;
+          throw e;
+        }
+        res = { status: rr.status, text: rr.text || '', headers: rr.headers || {} };
+      }
+
+      if (this._uploadCancelRequested) {
+        const e = new Error('已取消上传');
+        e.__cancelled = true;
+        throw e;
+      }
+
+      const h = res.headers || {};
+      const etag = h.etag || h.Etag || h.ETag || h['ETag'] || '';
+      state.parts[String(n)] = etag ? String(etag).trim() : '';
+      await this.saveMultipartState(resumeKey, state);
+      if (onProgress) onProgress(Math.min(1, end / size));
+    }
+
+    // 某些 CORS 配置不暴露 ETag 响应头：合并前用 ListParts 补全
+    const missing = [];
+    for (let n = 1; n <= totalParts; n++) {
+      if (!state.parts[String(n)]) missing.push(n);
+    }
+    if (missing.length) {
+      try {
+        const remote = await ossListParts(cfg, state.key, state.uploadId);
+        for (const n of missing) {
+          if (remote[String(n)]) state.parts[String(n)] = remote[String(n)];
+        }
+      } catch (err) {
+        const e = new Error('获取分片 ETag 失败：' + ((err && err.message) || err));
+        if (err && err.status === 404) e.__noSuchUpload = true;
+        throw e;
+      }
+    }
+    for (let n = 1; n <= totalParts; n++) {
+      if (!state.parts[String(n)]) {
+        const e = new Error('分片 ' + n + ' 缺少 ETag，无法合并');
+        throw e;
+      }
+    }
+
+    const xml = buildCompleteMultipartXml(totalParts, state.parts);
+    const complete = await ossRequest(
+      cfg,
+      'POST',
+      state.key,
+      { uploadId: state.uploadId },
+      { body: xml, contentType: 'application/xml', subresources: ['uploadId'] }
+    );
+    if (complete.status < 200 || complete.status >= 300) {
+      const e = new Error('合并分片失败（HTTP ' + complete.status + '）' + extractOssError(complete.text));
+      if (complete.status === 404 || /NoSuchUpload/i.test(complete.text || '')) e.__noSuchUpload = true;
+      throw e;
+    }
+
+    await this.saveMultipartState(resumeKey, null);
+    if (onProgress) onProgress(1);
+    if ((cfg.accessMode || 'presigned') === 'public') return ossPublicUrl(cfg, state.key);
+    return ossPresign(cfg, state.key);
+  }
+
   /**
    * 私有链接续期（S3 预签名 / OSS URL 签名）：
    * 扫描当前笔记里的签名链接，反推对象 key 后重新签发，再整体替换。
    */
   async refreshPresignedLinks(editor) {
+    if (this.isLockedNotice()) return;
     const provider = this.settings.provider;
     if (provider !== 's3' && provider !== 'oss') {
       new Notice('当前上传方式不需要续期');
@@ -1710,8 +3203,10 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
     const content = editor.getValue();
     const found = content.match(/https?:\/\/[^\s)"'<>\]]+/g) || [];
-    const marker = provider === 'oss' ? 'OSSAccessKeyId=' : 'X-Amz-Signature=';
-    const targets = Array.from(new Set(found)).filter((u) => u.indexOf(marker) !== -1);
+    const targets = Array.from(new Set(found)).filter((u) => {
+      if (provider === 'oss') return u.indexOf('x-oss-signature=') !== -1 || u.indexOf('OSSAccessKeyId=') !== -1;
+      return u.indexOf('X-Amz-Signature=') !== -1;
+    });
 
     if (!targets.length) {
       new Notice('当前笔记里没有需要续期的私有链接');
@@ -1754,6 +3249,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
    * 旧链接的路径保持不变（rclone 迁移时保留了目录结构），只换域名并补上新签名。
    */
   async rewriteLegacyLinks(editor) {
+    if (this.isLockedNotice()) return;
     const content = editor.getValue();
     const map = await this.buildLegacyMap(content);
 
@@ -1796,6 +3292,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   /** 全仓库替换：先扫描统计，弹窗确认，再逐个文件改写 */
   async rewriteLegacyLinksInVault() {
+    if (this.isLockedNotice()) return;
     const cfg = this.settings.oss;
     const legacy = (cfg.legacyBaseUrl || '').trim().replace(/\/+$/, '');
     if (!legacy) {
@@ -1933,6 +3430,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   /** C：把渲染出来的 img/video/audio 的 src 换成现签的地址 */
   async upgradeRenderedMedia(el) {
+    if (this.isLocked()) return;
     if (this.settings.provider !== 'oss') return;
     if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') return;
     if (this.settings.oss.renderSign === false) return;
@@ -1988,6 +3486,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
   /** 单个节点：是我们的域名、且签名已过期或快过期，就换成新签名 */
   maybeUpgradeNode(node) {
     if (!node || typeof node.getAttribute !== 'function') return;
+    if (this.isLocked()) return;
     if (this.settings.provider !== 'oss') return;
     if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') return;
     if (this.settings.oss.renderSign === false) return;
@@ -2020,7 +3519,8 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
     while ((match = re.exec(text)) !== null) {
       const url = match[0];
-      if (url.indexOf('OSSAccessKeyId=') === -1) continue; // 只处理 OSS 签名链接
+      // 只处理 OSS 签名链接（V1 或 V4）
+      if (url.indexOf('x-oss-signature=') === -1 && url.indexOf('OSSAccessKeyId=') === -1) continue;
       const key = this.ourKeyFromUrl(url);
       if (!key) continue;
 
@@ -2069,6 +3569,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
    * （有光标/选区的那个可能正在输入，留给下次或渲染时签名兜底）。
    */
   async refreshOpenNotes() {
+    if (this.isLocked()) return;
     if (this.settings.provider !== 'oss') return;
     if (this.settings.oss.autoRefresh === false) return;
     if ((this.settings.oss.accessMode || 'presigned') !== 'presigned') return;
@@ -2104,6 +3605,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   /** 全仓库刷新：扫描所有 md，把已过期或 24 小时内过期的链接重签，确认后执行 */
   async refreshExpiringLinksInVault() {
+    if (this.isLockedNotice()) return;
     if (this.settings.provider !== 'oss') {
       new Notice('仅 OSS 上传方式可用');
       return;
@@ -2335,6 +3837,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   /** 打开旋转弹窗，保存时覆盖云端对象并更新笔记里的链接 */
   openRotateModal(key, src) {
+    if (this.isLockedNotice()) return;
     if (!this.getActiveEditor()) {
       new Notice('请在编辑模式下使用');
       return;
@@ -2689,6 +4192,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
   }
 
   chooseBatchRotate() {
+    if (this.isLockedNotice()) return;
     if (this.settings.provider !== 'oss') {
       new Notice('仅 OSS 上传方式可用');
       return;
@@ -2759,6 +4263,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   /** 对比桶内对象与整个仓库的 Markdown 引用，找出没人引用的对象并删除 */
   async cleanupOrphanObjects() {
+    if (this.isLockedNotice()) return;
     if (this.settings.provider !== 'oss') {
       new Notice('仅 OSS 上传方式可用');
       return;
@@ -2834,6 +4339,7 @@ class MultimediaAutoUploadPlugin extends Plugin {
 
   /** 设置面板里的「测试连接」，按当前 provider 分流 */
   async testConnection() {
+    if (this.isLocked()) return { ok: false, message: '主密码已锁定，请先解锁' };
     if (this.settings.provider === 'oss') return this.testOss();
     if (this.settings.provider === 's3') return this.testS3();
     return this.testPicList();
@@ -2916,10 +4422,28 @@ class MultimediaSettingTab extends PluginSettingTab {
     const isS3 = s.provider === 's3';
     const isOss = s.provider === 'oss';
 
+    // ---- 0. 界面语言 ----
+    new Setting(containerEl)
+      .setName('界面语言')
+      .setDesc('自动：跟随 Obsidian 语言设置；也可以固定为简体中文或 English。')
+      .addDropdown((dd) =>
+        dd
+          .addOption('auto', '自动（跟随 Obsidian）')
+          .addOption('zh', '简体中文')
+          .addOption('en', 'English')
+          .setValue(s.language || 'auto')
+          .onChange(async (value) => {
+            s.language = value;
+            UI_LANG = detectUiLanguage(value);
+            await this.plugin.saveSettings();
+            this.display();
+          })
+      );
+
     // ---- 1. 上传方式 ----
     new Setting(containerEl)
       .setName('上传方式')
-      .setDesc('PicList：调用本机 PicList 服务。S3 兼容存储：内置上传，支持 S3 / R2 / MinIO。阿里云 OSS：原生 V1 签名，支持自定义域名和长有效期链接。')
+      .setDesc('PicList：调用本机 PicList 服务。S3 兼容存储：内置上传，支持 S3 / R2 / MinIO。阿里云 OSS：原生签名，支持 V1/V4、自定义域名和签名链接续期。')
       .addDropdown((dd) =>
         dd
           .addOption('piclist', 'PicList 本地服务')
@@ -2937,9 +4461,25 @@ class MultimediaSettingTab extends PluginSettingTab {
     if (isOss) {
       const cfg = s.oss;
 
+      const addOssText = (key, name, desc, placeholder, password) => {
+        new Setting(containerEl)
+          .setName(name)
+          .setDesc(desc)
+          .addText((text) => {
+            if (password) text.inputEl.type = 'password';
+            text
+              .setPlaceholder(placeholder || '')
+              .setValue(cfg[key] || '')
+              .onChange(async (value) => {
+                cfg[key] = (value || '').trim();
+                await this.plugin.saveSettings();
+              });
+          });
+      };
+
       new Setting(containerEl)
         .setName('访问方式')
-        .setDesc('私有：用 V1 URL 签名访问，桶保持私有。公开读：桶允许匿名读，链接不带签名。')
+        .setDesc('私有：用 V1/V4 URL 签名访问，桶保持私有。公开读：桶允许匿名读，链接不带签名。')
         .addDropdown((dd) =>
           dd
             .addOption('presigned', '私有（URL 签名）')
@@ -2951,6 +4491,25 @@ class MultimediaSettingTab extends PluginSettingTab {
               this.display();
             })
         );
+
+      new Setting(containerEl)
+        .setName('签名版本')
+        .setDesc('V4（OSS4-HMAC-SHA256）：更安全，阿里云推荐，有效期最长 7 天。V1：旧版 HMAC-SHA1 签名，兼容已有链接，有效期可设很长。')
+        .addDropdown((dd) =>
+          dd
+            .addOption('v4', 'V4（推荐）')
+            .addOption('v1', 'V1（兼容）')
+            .setValue(ossSignVersion(cfg))
+            .onChange(async (value) => {
+              cfg.signatureVersion = value;
+              await this.plugin.saveSettings();
+              this.display();
+            })
+        );
+
+      if (ossSignVersion(cfg) === 'v4') {
+        addOssText('region', '地域 Region（V4）', 'Bucket 所在地域，例如 cn-hongkong、cn-hangzhou、cn-shanghai；使用标准 aliyuncs 域名时可自动识别。', 'cn-hongkong');
+      }
 
       if ((cfg.accessMode || 'presigned') === 'presigned') {
         new Setting(containerEl)
@@ -2987,22 +4546,6 @@ class MultimediaSettingTab extends PluginSettingTab {
           );
       }
 
-      const addOssText = (key, name, desc, placeholder, password) => {
-        new Setting(containerEl)
-          .setName(name)
-          .setDesc(desc)
-          .addText((text) => {
-            if (password) text.inputEl.type = 'password';
-            text
-              .setPlaceholder(placeholder || '')
-              .setValue(cfg[key] || '')
-              .onChange(async (value) => {
-                cfg[key] = (value || '').trim();
-                await this.plugin.saveSettings();
-              });
-          });
-      };
-
       addOssText('endpoint', '访问地址', '自定义域名或默认域名，例：https://cdn.example.com；上传和读取都用它。', 'https://...');
       addOssText('bucket', 'Bucket', '桶名。即使是自定义域名，签名里也需要它。', 'my-bucket');
       addOssText('accessKeyId', 'Access Key ID', 'RAM 子账号的 AccessKey', '');
@@ -3014,6 +4557,35 @@ class MultimediaSettingTab extends PluginSettingTab {
       }
 
       addOssText('legacyBaseUrl', '旧图床前缀（可选）', '用于「替换旧图床链接」命令，例如 https://old-cdn.example.com', 'https://old.example.com');
+
+      // ---- 大文件分片上传 ----
+      new Setting(containerEl)
+        .setName('分片上传阈值（MB，0 = 关闭）')
+        .setDesc('文件大于等于该大小时改用分片上传，支持进度、取消和断点续传（取消/失败后再次粘贴同一文件会从已上传的分片继续）。默认 8。')
+        .addText((text) =>
+          text
+            .setPlaceholder('8')
+            .setValue(String(cfg.multipartThresholdMB === undefined ? 8 : cfg.multipartThresholdMB))
+            .onChange(async (value) => {
+              const n = parseFloat(value);
+              cfg.multipartThresholdMB = isNaN(n) ? 8 : Math.max(0, n);
+              await this.plugin.saveSettings();
+            })
+        );
+
+      new Setting(containerEl)
+        .setName('分片大小（MB，1-512）')
+        .setDesc('每个分片的大小，默认 8 MB；片数超过 10000 时会自动增大。')
+        .addText((text) =>
+          text
+            .setPlaceholder('8')
+            .setValue(String(cfg.partSizeMB || 8))
+            .onChange(async (value) => {
+              const n = parseInt(value, 10);
+              cfg.partSizeMB = isNaN(n) ? 8 : Math.min(512, Math.max(1, n));
+              await this.plugin.saveSettings();
+            })
+        );
 
       // ---- 覆盖前备份原图 ----
       new Setting(containerEl)
@@ -3170,9 +4742,10 @@ class MultimediaSettingTab extends PluginSettingTab {
         );
 
       containerEl.createEl('p', {
-        text:
+        text: tt(
           '提示：私有桶的预签名链接只能续期、不能永久化 —— 想长期有效请把桶接到 CDN 或带令牌的网关，' +
-          '然后把地址填进「公开访问前缀」。',
+            '然后把地址填进「公开访问前缀」。'
+        ),
         cls: 'setting-item-description',
       });
     } else {
@@ -3189,6 +4762,37 @@ class MultimediaSettingTab extends PluginSettingTab {
               await this.plugin.saveSettings();
             })
         );
+    }
+
+    // ---- 2.5 主密码加密（保护 data.json 里的 AK/SK）----
+    const hasEnc = this.plugin.hasEncryption();
+    const locked = this.plugin.isLocked();
+    const encSetting = new Setting(containerEl)
+      .setName('主密码加密')
+      .setDesc(
+        !hasEnc
+          ? '当前未加密：AccessKey ID / Secret 以明文保存在 data.json。设置主密码后会改用 AES-GCM 加密，启动时需要解锁。'
+          : locked
+          ? '已加密（当前已锁定）：AccessKey 已加密保存，请解锁后才能上传。'
+          : '已加密（当前已解锁）：AccessKey 只在内存中明文存在，写入 data.json 时使用 AES-GCM 加密。'
+      );
+
+    if (!hasEnc) {
+      encSetting.addButton((btn) =>
+        btn.setButtonText('设置主密码').setCta().onClick(() => this.plugin.openSetMasterPassword(false))
+      );
+    } else if (locked) {
+      encSetting
+        .addButton((btn) => btn.setButtonText('解锁').setCta().onClick(() => this.plugin.openUnlockModal()))
+        .addButton((btn) => btn.setButtonText('移除加密').setWarning().onClick(() => this.plugin.openDisableEncryption()));
+    } else {
+      encSetting
+        .addButton((btn) => btn.setButtonText('修改主密码').onClick(() => this.plugin.openSetMasterPassword(true)))
+        .addButton((btn) => btn.setButtonText('立即锁定').onClick(() => {
+          this.plugin.lockMasterPassword();
+          this.display();
+        }))
+        .addButton((btn) => btn.setButtonText('移除加密').setWarning().onClick(() => this.plugin.openDisableEncryption()));
     }
 
     // ---- 3. 图片处理策略 ----
@@ -3216,13 +4820,15 @@ class MultimediaSettingTab extends PluginSettingTab {
     const officialEnabled = this.plugin.isOfficialPluginEnabled();
     const handlesImages = this.plugin.shouldHandleImages();
     const status = [
-      officialEnabled ? '官方 Image Auto Upload：已启用' : '官方 Image Auto Upload：未启用',
-      handlesImages ? '图片：由本插件上传' : '图片：不由本插件上传',
-      isOss
-        ? '音频 / 视频：上传到 OSS（' + (s.oss.bucket || '未配置桶') + '）'
-        : isS3
-        ? '音频 / 视频：上传到 S3（' + (s.s3.bucket || '未配置桶') + '）'
-        : '音频 / 视频：上传到 PicList',
+      tt(officialEnabled ? '官方 Image Auto Upload：已启用' : '官方 Image Auto Upload：未启用'),
+      tt(handlesImages ? '图片：由本插件上传' : '图片：不由本插件上传'),
+      tt(
+        isOss
+          ? '音频 / 视频：上传到 OSS（' + (s.oss.bucket || '未配置桶') + '）'
+          : isS3
+          ? '音频 / 视频：上传到 S3（' + (s.s3.bucket || '未配置桶') + '）'
+          : '音频 / 视频：上传到 PicList'
+      ),
     ];
 
     new Setting(containerEl).setName('当前生效状态').setDesc(status.join(' · '));
@@ -3255,28 +4861,138 @@ class MultimediaSettingTab extends PluginSettingTab {
         .setButtonText('重置')
         .setWarning()
         .onClick(async () => {
+          const savedEnc = this.plugin.settings._encryption;
+          const savedEncKey = this.plugin._masterKey;
+          const savedEncPwd = this.plugin._masterPassword;
           this.plugin.settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+          this.plugin.settings._encryption = savedEnc || null;
+          this.plugin.settings._multipart = {};
+          this.plugin._masterKey = savedEncKey || null;
+          this.plugin._masterPassword = savedEncPwd || '';
           await this.plugin.saveSettings();
           this.display();
-          new Notice('已恢复默认设置');
+          new Notice(savedEnc ? '已恢复默认设置（主密码加密保持不变）' : '已恢复默认设置');
         })
     );
 
     // ---- 7. 说明文字 ----
     containerEl.createEl('p', {
-      text:
+      text: tt(
         '支持的格式 —— 图片：png / jpg / jpeg / gif / webp / bmp / svg / avif；' +
-        '音频：mp3 / wav / m4a / aac / flac / ogg / opus；' +
-        '视频：mp4 / webm / mov / mkv / m4v / avi。',
+          '音频：mp3 / wav / m4a / aac / flac / ogg / opus；' +
+          '视频：mp4 / webm / mov / mkv / m4v / avi。'
+      ),
       cls: 'setting-item-description',
     });
 
     containerEl.createEl('p', {
-      text:
+      text: tt(
         '上传失败时（PicList 未启动、S3 鉴权失败等），插件会弹出提示，并按 Obsidian 的「新附件默认位置」' +
-        '把文件保存到本地，插入 ![[路径]]，行为和原生一致。',
+          '把文件保存到本地，插入 ![[路径]]，行为和原生一致。'
+      ),
       cls: 'setting-item-description',
     });
+  }
+}
+
+/* =============================================================================
+ * 五·B、主密码弹窗（设置 / 修改 / 解锁）
+ * ========================================================================== */
+
+class MasterPasswordModal extends Modal {
+  constructor(app, options) {
+    super(app);
+    this.options = options || {};
+    this.password = '';
+    this.confirm = '';
+    this.busy = false;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.createEl('h3', { text: tt(this.options.title || '主密码') });
+    if (this.options.desc) contentEl.createEl('p', { text: tt(this.options.desc) });
+
+    new Setting(contentEl).setName('主密码').addText((text) => {
+      this.pwdInput = text;
+      text.inputEl.type = 'password';
+      text.inputEl.autocomplete = 'off';
+      text.setPlaceholder('至少 4 位').onChange((v) => {
+        this.password = v || '';
+      });
+      text.inputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.submit();
+        }
+      });
+    });
+
+    if (this.options.requireConfirm) {
+      new Setting(contentEl).setName('确认主密码').addText((text) => {
+        text.inputEl.type = 'password';
+        text.inputEl.autocomplete = 'off';
+        text.setPlaceholder('再输入一次').onChange((v) => {
+          this.confirm = v || '';
+        });
+        text.inputEl.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            this.submit();
+          }
+        });
+      });
+    }
+
+    this.errorEl = contentEl.createEl('p');
+    this.errorEl.style.color = 'var(--text-error)';
+    this.errorEl.style.minHeight = '1.2em';
+
+    new Setting(contentEl)
+      .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
+      .addButton((b) => {
+        this.submitBtn = b;
+        b.setButtonText(this.options.submitText || '确定')
+          .setCta()
+          .onClick(() => this.submit());
+      });
+
+    setTimeout(() => {
+      try {
+        if (this.pwdInput) this.pwdInput.inputEl.focus();
+      } catch (e) {}
+    }, 30);
+  }
+
+  async submit() {
+    if (this.busy) return;
+    const pwd = this.password || '';
+    if (this.options.requireConfirm && pwd !== (this.confirm || '')) {
+      this.errorEl.setText(tt('两次输入不一致'));
+      return;
+    }
+    if (pwd.length < 4) {
+      this.errorEl.setText(tt('主密码至少 4 位'));
+      return;
+    }
+    this.busy = true;
+    if (this.submitBtn) this.submitBtn.setDisabled(true).setButtonText('处理中…');
+    try {
+      if (this.options.onSubmit) await this.options.onSubmit(pwd);
+      this.close();
+    } catch (err) {
+      const msg =
+        err && (err.name === 'OperationError' || /decrypt|operation/i.test(String(err)))
+          ? tt('密码错误或数据已损坏')
+          : tt((err && err.message) || String(err));
+      this.errorEl.setText(msg);
+      this.busy = false;
+      if (this.submitBtn) this.submitBtn.setDisabled(false).setButtonText(this.options.submitText || '确定');
+    }
+  }
+
+  onClose() {
+    this.contentEl.empty();
   }
 }
 
@@ -3295,8 +5011,8 @@ class ConfirmModal extends Modal {
 
   onOpen() {
     const { contentEl } = this;
-    contentEl.createEl('h3', { text: this.titleText });
-    this.lines.forEach((line) => contentEl.createEl('p', { text: line }));
+    contentEl.createEl('h3', { text: tt(this.titleText) });
+    this.lines.forEach((line) => contentEl.createEl('p', { text: tt(line) }));
 
     new Setting(contentEl)
       .addButton((btn) => btn.setButtonText('取消').onClick(() => this.close()))
@@ -3336,6 +5052,11 @@ class RotateImageModal extends Modal {
     this.freeAngle = 0; // 自由角度（±5° 纠偏）
     this._viewW = 0;
     this._viewH = 0;
+    this.ratioLock = 'free'; // 'free' | '1:1' | '16:9' | '9:16'
+    this.history = [];
+    this.historyIndex = -1;
+    this._histTimer = 0;
+    this._keyHandler = null;
   }
 
   async onOpen() {
@@ -3344,7 +5065,7 @@ class RotateImageModal extends Modal {
     this.modalEl.style.width = '720px';
     this.modalEl.style.maxWidth = '92vw';
 
-    contentEl.createEl('h3', { text: '编辑图片（旋转 / 裁剪）' });
+    contentEl.createEl('h3', { text: tt('编辑图片（旋转 / 裁剪）') });
 
     // 固定高度的预览舞台：图片按比例缩放居中，旋转时舞台尺寸不变，按钮行也就不会跳
     this.stageEl = contentEl.createEl('div');
@@ -3372,7 +5093,7 @@ class RotateImageModal extends Modal {
     this.canvasEl.addEventListener('pointerup', (e) => this.onPointerUp(e));
     this.canvasEl.addEventListener('pointercancel', (e) => this.onPointerUp(e));
 
-    this.hintEl = contentEl.createEl('p', { text: '加载中…', cls: 'setting-item-description' });
+    this.hintEl = contentEl.createEl('p', { text: tt('加载中…'), cls: 'setting-item-description' });
 
     new Setting(contentEl)
       .addButton((b) => b.setButtonText('↺ 左转 90°').onClick(() => this.rotateBy(-90)))
@@ -3381,9 +5102,30 @@ class RotateImageModal extends Modal {
       .addButton((b) => b.setButtonText('重置裁剪').onClick(() => this.resetCrop()));
 
     new Setting(contentEl)
+      .setName('裁剪比例')
+      .setDesc('锁定后拖拽框选和调整大小都会保持比例；自由 = 不限制。')
+      .addDropdown((dd) => {
+        this.ratioDropdown = dd;
+        return dd
+          .addOption('free', '自由')
+          .addOption('1:1', '1:1 正方形')
+          .addOption('16:9', '16:9 横屏')
+          .addOption('9:16', '9:16 竖屏')
+          .setValue(this.ratioLock)
+          .onChange((value) => {
+            this.ratioLock = value;
+            this.applyRatioToSelection();
+            this.recordsHistoryDebounced(0);
+            this.updateHint();
+            this.render();
+          });
+      });
+
+    new Setting(contentEl)
       .setName('微调角度（±5° 纠偏）')
       .setDesc('0° 表示不微调；拖动滑块后图片会按角度旋转，边缘补白。')
-      .addSlider((s) =>
+      .addSlider((s) => {
+        this.angleSlider = s;
         s
           .setLimits(-5, 5, 0.1)
           .setValue(0)
@@ -3393,27 +5135,284 @@ class RotateImageModal extends Modal {
             this.sel = null;
             this.render();
             this.updateHint();
-          })
-      );
+            this.recordsHistoryDebounced(300);
+          });
+      });
 
     new Setting(contentEl)
+      .addButton((b) => {
+        this.undoBtn = b;
+        b.setButtonText('↶ 撤销').setTooltip('Ctrl/Cmd+Z').setDisabled(true).onClick(() => this.undo());
+      })
+      .addButton((b) => {
+        this.redoBtn = b;
+        b.setButtonText('↷ 重做').setTooltip('Ctrl/Cmd+Shift+Z').setDisabled(true).onClick(() => this.redo());
+      })
       .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
       .addButton((b) => {
         this.saveBtn = b;
         b.setButtonText('保存并覆盖').setCta().onClick(() => this.save());
       });
 
+    // 键盘快捷键：Ctrl/Cmd+Z 撤销，Ctrl/Cmd+Shift+Z 或 Ctrl+Y 重做
+    this._keyHandler = (evt) => {
+      if (!this.modalEl || !document.body.contains(this.modalEl)) return;
+      const mod = evt.ctrlKey || evt.metaKey;
+      if (!mod) return;
+      const k = String(evt.key || '').toLowerCase();
+      if (k === 'z') {
+        evt.preventDefault();
+        evt.stopPropagation();
+        if (evt.shiftKey) this.redo();
+        else this.undo();
+      } else if (k === 'y') {
+        evt.preventDefault();
+        evt.stopPropagation();
+        this.redo();
+      }
+    };
+    document.addEventListener('keydown', this._keyHandler, true);
+
     try {
       const res = await requestUrl({ url: this.options.src, method: 'GET' });
       const blob = new Blob([new Uint8Array(res.arrayBuffer)]);
       this.mime = blob.type || 'image/jpeg';
       this.bitmap = await createImageBitmap(blob);
+      this.history = [this.snapshot()];
+      this.historyIndex = 0;
+      this.updateHistoryButtons();
       this.updateHint();
       this.render();
     } catch (err) {
-      this.hintEl.setText('加载失败：' + ((err && err.message) || err));
+      this.hintEl.setText(tt('加载失败：') + ((err && err.message) || err));
       if (this.saveBtn) this.saveBtn.setDisabled(true);
     }
+  }
+
+  /* ---------- 裁剪比例 ---------- */
+
+  aspectRatioValue() {
+    if (this.ratioLock === '1:1') return 1;
+    if (this.ratioLock === '16:9') return 16 / 9;
+    if (this.ratioLock === '9:16') return 9 / 16;
+    return 0;
+  }
+
+  /** 切换比例时，把已有裁剪框调整成新比例（居中、限制在画布内） */
+  applyRatioToSelection() {
+    const ratio = this.aspectRatioValue();
+    if (!ratio || !this.sel || !this.bitmap) return;
+    const W = this.canvasEl.width;
+    const H = this.canvasEl.height;
+    const s = this.sel;
+    const cx = s.x + s.w / 2;
+    const cy = s.y + s.h / 2;
+    let w = s.w;
+    let h = w / ratio;
+    if (h > H) {
+      h = H;
+      w = h * ratio;
+    }
+    if (w > W) {
+      w = W;
+      h = w / ratio;
+    }
+    w = Math.max(1, w);
+    h = Math.max(1, h);
+    let x = cx - w / 2;
+    let y = cy - h / 2;
+    x = Math.min(Math.max(0, x), Math.max(0, W - w));
+    y = Math.min(Math.max(0, y), Math.max(0, H - h));
+    this.sel = { x: x, y: y, w: w, h: h };
+  }
+
+  /** 根据拖拽起点/当前点生成新裁剪框（支持比例锁定） */
+  buildSelectionFromDrag(start, p) {
+    const W = this.canvasEl.width;
+    const H = this.canvasEl.height;
+    const ratio = this.aspectRatioValue();
+    const dx = p.x - start.x;
+    const dy = p.y - start.y;
+
+    if (!ratio) {
+      const x = Math.min(start.x, p.x);
+      const y = Math.min(start.y, p.y);
+      return { x: x, y: y, w: Math.abs(dx), h: Math.abs(dy) };
+    }
+
+    const signX = dx >= 0 ? 1 : -1;
+    const signY = dy >= 0 ? 1 : -1;
+    const maxW = signX > 0 ? W - start.x : start.x;
+    const maxH = signY > 0 ? H - start.y : start.y;
+    let w = Math.abs(dx);
+    let h = Math.abs(dy);
+    if (w / Math.max(h, 1e-6) > ratio) h = w / ratio;
+    else w = h * ratio;
+    if (w > maxW) {
+      w = maxW;
+      h = w / ratio;
+    }
+    if (h > maxH) {
+      h = maxH;
+      w = h * ratio;
+    }
+    if (w < 1 || h < 1) return { x: start.x, y: start.y, w: 0, h: 0 };
+    const x = signX > 0 ? start.x : start.x - w;
+    const y = signY > 0 ? start.y : start.y - h;
+    return {
+      x: Math.min(Math.max(0, x), Math.max(0, W - w)),
+      y: Math.min(Math.max(0, y), Math.max(0, H - h)),
+      w: w,
+      h: h,
+    };
+  }
+
+  /** 比例锁定时调整 8 个手柄的 resize */
+  resizeWithRatio(s, p, mode, minSize) {
+    const W = this.canvasEl.width;
+    const H = this.canvasEl.height;
+    const ratio = this.aspectRatioValue();
+    const isCorner = mode.length === 2;
+
+    if (isCorner) {
+      const west = mode.indexOf('w') !== -1;
+      const north = mode.indexOf('n') !== -1;
+      const anchorX = west ? s.x + s.w : s.x;
+      const anchorY = north ? s.y + s.h : s.y;
+      let rawW = west ? anchorX - p.x : p.x - anchorX;
+      let rawH = north ? anchorY - p.y : p.y - anchorY;
+      let w = Math.max(minSize, rawW);
+      let h = Math.max(minSize, rawH);
+      if (w / h > ratio) h = w / ratio;
+      else w = h * ratio;
+      const maxW = west ? anchorX : W - anchorX;
+      const maxH = north ? anchorY : H - anchorY;
+      if (w > maxW) {
+        w = maxW;
+        h = w / ratio;
+      }
+      if (h > maxH) {
+        h = maxH;
+        w = h * ratio;
+      }
+      if (w > maxW) {
+        w = maxW;
+        h = w / ratio;
+      }
+      const x = west ? anchorX - w : anchorX;
+      const y = north ? anchorY - h : anchorY;
+      return { x: x, y: y, w: w, h: h };
+    }
+
+    if (mode === 'e' || mode === 'w') {
+      const west = mode === 'w';
+      const anchorX = west ? s.x + s.w : s.x;
+      const rawW = west ? anchorX - p.x : p.x - anchorX;
+      let w = Math.max(minSize, rawW);
+      const maxW = west ? anchorX : W - anchorX;
+      w = Math.min(w, maxW);
+      let h = w / ratio;
+      if (h > H) {
+        h = H;
+        w = h * ratio;
+        w = Math.min(w, maxW);
+        h = w / ratio;
+      }
+      const cy = s.y + s.h / 2;
+      let y = cy - h / 2;
+      y = Math.min(Math.max(0, y), Math.max(0, H - h));
+      const x = west ? anchorX - w : anchorX;
+      return { x: x, y: y, w: w, h: h };
+    }
+
+    // mode === 'n' || 's'
+    const north = mode === 'n';
+    const anchorY = north ? s.y + s.h : s.y;
+    const rawH = north ? anchorY - p.y : p.y - anchorY;
+    let h = Math.max(minSize, rawH);
+    const maxH = north ? anchorY : H - anchorY;
+    h = Math.min(h, maxH);
+    let w = h * ratio;
+    if (w > W) {
+      w = W;
+      h = w / ratio;
+      h = Math.min(h, maxH);
+      w = h * ratio;
+    }
+    const cx = s.x + s.w / 2;
+    let x = cx - w / 2;
+    x = Math.min(Math.max(0, x), Math.max(0, W - w));
+    const y = north ? anchorY - h : anchorY;
+    return { x: x, y: y, w: w, h: h };
+  }
+
+  /* ---------- 撤销 / 重做 ---------- */
+
+  snapshot() {
+    return {
+      rotation: this.rotation,
+      freeAngle: this.freeAngle,
+      ratioLock: this.ratioLock,
+      sel: this.sel ? { x: this.sel.x, y: this.sel.y, w: this.sel.w, h: this.sel.h } : null,
+    };
+  }
+
+  restore(snap) {
+    if (!snap) return;
+    this.rotation = snap.rotation || 0;
+    this.freeAngle = snap.freeAngle || 0;
+    this.ratioLock = snap.ratioLock || 'free';
+    this.sel = snap.sel ? { x: snap.sel.x, y: snap.sel.y, w: snap.sel.w, h: snap.sel.h } : null;
+    if (this.angleSlider) {
+      try {
+        this.angleSlider.setValue(this.freeAngle);
+      } catch (e) {}
+    }
+    if (this.ratioDropdown) {
+      try {
+        this.ratioDropdown.setValue(this.ratioLock);
+      } catch (e) {}
+    }
+    this.updateHint();
+    this.render();
+    this.updateHistoryButtons();
+  }
+
+  recordHistory() {
+    if (!this.bitmap) return;
+    const snap = this.snapshot();
+    const cur = this.history[this.historyIndex];
+    if (cur && JSON.stringify(cur) === JSON.stringify(snap)) return;
+    this.history = this.history.slice(0, this.historyIndex + 1);
+    this.history.push(snap);
+    if (this.history.length > 60) this.history.shift();
+    this.historyIndex = this.history.length - 1;
+    this.updateHistoryButtons();
+  }
+
+  recordsHistoryDebounced(delay) {
+    if (this._histTimer) clearTimeout(this._histTimer);
+    this._histTimer = setTimeout(() => {
+      this._histTimer = 0;
+      this.recordHistory();
+    }, delay || 0);
+  }
+
+  undo() {
+    if (this.historyIndex <= 0) return;
+    this.historyIndex -= 1;
+    this.restore(this.history[this.historyIndex]);
+  }
+
+  redo() {
+    if (this.historyIndex >= this.history.length - 1) return;
+    this.historyIndex += 1;
+    this.restore(this.history[this.historyIndex]);
+  }
+
+  updateHistoryButtons() {
+    if (this.undoBtn) this.undoBtn.setDisabled(this.historyIndex <= 0);
+    if (this.redoBtn) this.redoBtn.setDisabled(this.historyIndex >= this.history.length - 1);
   }
 
   /** 旋转（含自由角度）后的画布尺寸 */
@@ -3483,16 +5482,30 @@ class RotateImageModal extends Modal {
     if (!this.bitmap) return;
     const size = this.rotatedSize();
     let out = '';
-    if (this.sel) {
-      out =
-        '原图 ' + this.bitmap.width + ' × ' + this.bitmap.height +
-        '　→　保存为 ' + Math.round(this.sel.w) + ' × ' + Math.round(this.sel.h) + '（已裁剪）';
+    if (UI_LANG === 'en') {
+      if (this.sel) {
+        out =
+          'Original ' + this.bitmap.width + ' × ' + this.bitmap.height +
+          ' → Saved as ' + Math.round(this.sel.w) + ' × ' + Math.round(this.sel.h) + ' (cropped)';
+      } else {
+        out =
+          'Original ' + this.bitmap.width + ' × ' + this.bitmap.height +
+          ' → Saved as ' + size.w + ' × ' + size.h;
+      }
+      out += '; drag outside to reselect, inside to move, edges/corners to resize';
     } else {
-      out =
-        '原图 ' + this.bitmap.width + ' × ' + this.bitmap.height +
-        '　→　保存为 ' + size.w + ' × ' + size.h;
+      if (this.sel) {
+        out =
+          '原图 ' + this.bitmap.width + ' × ' + this.bitmap.height +
+          '　→　保存为 ' + Math.round(this.sel.w) + ' × ' + Math.round(this.sel.h) + '（已裁剪）';
+      } else {
+        out =
+          '原图 ' + this.bitmap.width + ' × ' + this.bitmap.height +
+          '　→　保存为 ' + size.w + ' × ' + size.h;
+      }
+      out += '；框外拖动重新框选，框内拖动移动，拖边缘/角调整大小';
     }
-    this.hintEl.setText(out + '；框外拖动重新框选，框内拖动移动，拖边缘/角调整大小');
+    this.hintEl.setText(out);
   }
 
   rotateBy(deg) {
@@ -3500,12 +5513,14 @@ class RotateImageModal extends Modal {
     this.sel = null;
     this.updateHint();
     this.render();
+    this.recordHistory();
   }
 
   resetCrop() {
     this.sel = null;
     this.updateHint();
     this.render();
+    this.recordHistory();
   }
 
   /** 鼠标/触摸坐标 → 画布像素坐标（画布被 CSS 缩放过） */
@@ -3614,33 +5629,32 @@ class RotateImageModal extends Modal {
     const minSize = Math.max(8, Math.round(this.hitTolerance() * 0.8));
 
     if (this.mode === 'new') {
-      this.sel = {
-        x: Math.min(start.x, p.x),
-        y: Math.min(start.y, p.y),
-        w: Math.abs(p.x - start.x),
-        h: Math.abs(p.y - start.y),
-      };
+      this.sel = this.buildSelectionFromDrag(start, p);
     } else if (this.mode === 'move' && s) {
       const x = Math.min(Math.max(s.x + (p.x - start.x), 0), this.canvasEl.width - s.w);
       const y = Math.min(Math.max(s.y + (p.y - start.y), 0), this.canvasEl.height - s.h);
       this.sel = { x: x, y: y, w: s.w, h: s.h };
     } else if (s) {
-      let left = s.x;
-      let top = s.y;
-      let right = s.x + s.w;
-      let bottom = s.y + s.h;
+      if (this.aspectRatioValue()) {
+        this.sel = this.resizeWithRatio(s, p, this.mode, minSize);
+      } else {
+        let left = s.x;
+        let top = s.y;
+        let right = s.x + s.w;
+        let bottom = s.y + s.h;
 
-      if (this.mode.indexOf('w') !== -1) left = Math.min(p.x, right - minSize);
-      if (this.mode.indexOf('e') !== -1) right = Math.max(p.x, left + minSize);
-      if (this.mode.indexOf('n') !== -1) top = Math.min(p.y, bottom - minSize);
-      if (this.mode.indexOf('s') !== -1) bottom = Math.max(p.y, top + minSize);
+        if (this.mode.indexOf('w') !== -1) left = Math.min(p.x, right - minSize);
+        if (this.mode.indexOf('e') !== -1) right = Math.max(p.x, left + minSize);
+        if (this.mode.indexOf('n') !== -1) top = Math.min(p.y, bottom - minSize);
+        if (this.mode.indexOf('s') !== -1) bottom = Math.max(p.y, top + minSize);
 
-      left = Math.max(0, left);
-      top = Math.max(0, top);
-      right = Math.min(this.canvasEl.width, right);
-      bottom = Math.min(this.canvasEl.height, bottom);
+        left = Math.max(0, left);
+        top = Math.max(0, top);
+        right = Math.min(this.canvasEl.width, right);
+        bottom = Math.min(this.canvasEl.height, bottom);
 
-      this.sel = { x: left, y: top, w: right - left, h: bottom - top };
+        this.sel = { x: left, y: top, w: right - left, h: bottom - top };
+      }
     }
 
     if (this._raf) return;
@@ -3663,6 +5677,7 @@ class RotateImageModal extends Modal {
     if (this.sel && (this.sel.w < 6 || this.sel.h < 6)) this.sel = null;
     this.updateHint();
     this.render();
+    this.recordHistory();
   }
 
   render() {
@@ -3769,6 +5784,11 @@ class RotateImageModal extends Modal {
 
   onClose() {
     if (this._raf) cancelAnimationFrame(this._raf);
+    if (this._histTimer) clearTimeout(this._histTimer);
+    if (this._keyHandler) {
+      document.removeEventListener('keydown', this._keyHandler, true);
+      this._keyHandler = null;
+    }
     this.contentEl.empty();
   }
 }
@@ -3785,8 +5805,8 @@ class RemoveImageModal extends Modal {
 
   onOpen() {
     const { contentEl } = this;
-    contentEl.createEl('h3', { text: this.options.title || '移除图片' });
-    (this.options.lines || []).forEach((line) => contentEl.createEl('p', { text: line }));
+    contentEl.createEl('h3', { text: tt(this.options.title || '移除图片') });
+    (this.options.lines || []).forEach((line) => contentEl.createEl('p', { text: tt(line) }));
 
     new Setting(contentEl)
       .addButton((b) => b.setButtonText('取消').onClick(() => this.close()))
@@ -3822,13 +5842,14 @@ class BatchRotateModal extends Modal {
 
   onOpen() {
     const { contentEl } = this;
-    contentEl.createEl('h3', { text: '批量旋转当前笔记的图片' });
+    contentEl.createEl('h3', { text: tt('批量旋转当前笔记的图片') });
     contentEl.createEl('p', {
-      text:
+      text: tt(
         '将旋转这篇笔记里的 ' + this.count + ' 张 OSS 图片，并覆盖云端对象。' +
-        (this.backupEnabled
-          ? '覆盖前会把原图另存到 _originals/ 备份。'
-          : '当前未开启「覆盖前备份原图」，覆盖后不可恢复。'),
+          (this.backupEnabled
+            ? '覆盖前会把原图另存到 _originals/ 备份。'
+            : '当前未开启「覆盖前备份原图」，覆盖后不可恢复。')
+      ),
     });
 
     new Setting(contentEl)
@@ -3870,14 +5891,15 @@ class OrphanModal extends Modal {
     const { contentEl } = this;
     const totalSize = this.orphans.reduce((sum, o) => sum + (o.size || 0), 0);
 
-    contentEl.createEl('h3', { text: '清理未被引用的云端对象' });
+    contentEl.createEl('h3', { text: tt('清理未被引用的云端对象') });
     contentEl.createEl('p', {
-      text:
+      text: tt(
         '桶里共 ' + this.totalObjects + ' 个对象，其中 ' + this.orphans.length +
-        ' 个没有被任何 Markdown 笔记引用，合计 ' + (totalSize / 1024).toFixed(1) + ' KB。',
+          ' 个没有被任何 Markdown 笔记引用，合计 ' + (totalSize / 1024).toFixed(1) + ' KB。'
+      ),
     });
     contentEl.createEl('p', {
-      text: '只扫描了笔记里的 OSS 链接；_originals/ 备份目录已排除。取消勾选你不确定的对象，只删除选中的。',
+      text: tt('只扫描了笔记里的 OSS 链接；_originals/ 备份目录已排除。取消勾选你不确定的对象，只删除选中的。'),
     });
 
     const listEl = contentEl.createDiv();
@@ -3958,5 +5980,49 @@ class OrphanModal extends Modal {
     this.contentEl.empty();
   }
 }
+
+MultimediaAutoUploadPlugin.__test = {
+  DEFAULT_SETTINGS: DEFAULT_SETTINGS,
+  encodeRfc3986: encodeRfc3986,
+  encodeS3Path: encodeS3Path,
+  canonicalQueryString: canonicalQueryString,
+  ossV4Build: ossV4Build,
+  ossV4SignedUrl: ossV4SignedUrl,
+  ossV4AuthHeaders: ossV4AuthHeaders,
+  ossPresignPut: ossPresignPut,
+  ossPresign: ossPresign,
+  ossSignVersion: ossSignVersion,
+  ossRegion: ossRegion,
+  parseOssDateTime: parseOssDateTime,
+  parseExpires: parseExpires,
+  amzDateString: amzDateString,
+  ossMultipartPartSize: ossMultipartPartSize,
+  shouldUseOssMultipart: shouldUseOssMultipart,
+  buildCompleteMultipartXml: buildCompleteMultipartXml,
+  quoteEtag: quoteEtag,
+  xmlEscapeText: xmlEscapeText,
+  xmlEscapeContent: xmlEscapeContent,
+  deriveMasterKey: deriveMasterKey,
+  encryptSecrets: encryptSecrets,
+  decryptSecrets: decryptSecrets,
+  collectSecretPayload: collectSecretPayload,
+  applySecretPayload: applySecretPayload,
+  bytesToBase64: bytesToBase64,
+  base64ToBytes: base64ToBytes,
+  parseXhrHeaders: parseXhrHeaders,
+  RotateImageModal: RotateImageModal,
+  MultimediaSettingTab: MultimediaSettingTab,
+  tt: tt,
+  detectUiLanguage: detectUiLanguage,
+  setUiLanguage: function (lang) {
+    UI_LANG = lang;
+  },
+  isExpiringOssSignedUrl: function (url, windowMs) {
+    if (!url) return false;
+    if (url.indexOf('x-oss-signature=') === -1 && url.indexOf('OSSAccessKeyId=') === -1) return false;
+    const exp = parseExpires(url);
+    return !!exp && exp * 1000 - Date.now() <= windowMs;
+  },
+};
 
 module.exports = MultimediaAutoUploadPlugin;
